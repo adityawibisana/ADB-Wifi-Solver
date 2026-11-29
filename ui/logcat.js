@@ -65,7 +65,8 @@ function lcLoad() {
     const saved = JSON.parse(localStorage.getItem(LC_STORE) || "{}");
     if (saved.filter) Object.assign(lc.filter, saved.filter);
     if (Array.isArray(saved.presets)) lc.presets = saved.presets;
-    lc.tab = localStorage.getItem(LC_TAB_STORE) === "logcat" ? "logcat" : "devices";
+    const tab = localStorage.getItem(LC_TAB_STORE);
+    lc.tab = ["logcat", "remote"].includes(tab) ? tab : "devices";
   } catch (_) {}
 }
 
@@ -763,8 +764,7 @@ function lcShowTab(tab) {
     b.classList.toggle("on", b.dataset.tab === tab);
     b.setAttribute("aria-selected", b.dataset.tab === tab);
   }
-  $("tab-devices").hidden = tab !== "devices";
-  $("tab-logcat").hidden = tab !== "logcat";
+  for (const name of ["devices", "logcat", "remote"]) $(`tab-${name}`).hidden = tab !== name;
   if (tab === "logcat") {
     lc.unseenCrashes = 0;
     lcRenderCrashes();

@@ -10,6 +10,7 @@ use crate::logcat::{self, Logcat};
 use crate::net::{self, Network};
 use crate::pairing::{Help, Session, MAX_ATTEMPTS};
 use crate::qr;
+use crate::remote::{self, Remote};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddrV4;
@@ -92,6 +93,7 @@ pub struct Shared {
     /// Serial number -> when to try reconnecting it automatically next, and the wait after that.
     retry: Mutex<HashMap<String, (Instant, Duration)>>,
     logcat: Arc<Logcat>,
+    remote: Arc<Remote>,
 }
 
 impl Shared {
@@ -122,6 +124,7 @@ impl Shared {
             network: Mutex::default(),
             retry: Mutex::default(),
             logcat: Logcat::new(),
+            remote: Arc::default(),
         })
     }
 
@@ -129,6 +132,7 @@ impl Shared {
     pub fn start(self: &Arc<Self>) {
         self.log(format!("startup: window created ({} ms)", crate::ms_since_launch()));
         self.load_history();
+        self.load_remote();
         spawn_emitter(self.clone());
         spawn_device_poller(self.clone());
         spawn_watcher(self.clone());
@@ -274,6 +278,13 @@ impl Shared {
             *self.history.lock().unwrap() = store;
         }
         *self.history_path.lock().unwrap() = path;
+    }
+
+    fn load_remote(&self) {
+        if let Ok(dir) = self.handle.path().app_config_dir() {
+            let line = self.remote.load(&dir.join("remote.json"));
+            self.log(line);
+        }
     }
 
     fn save_history(&self) {
@@ -743,6 +754,7 @@ impl Shared {
             server,
             log_total: self.log.lock().unwrap().total,
             logcat,
+            remote: self.remote.dto(),
         }
     }
 }
@@ -765,6 +777,7 @@ pub struct Snapshot {
     log_total: u64,
     /// Phones for the Logcat tab.
     logcat: Vec<LogcatPhoneDto>,
+    remote: remote::Dto,
 }
 
 #[derive(Serialize)]
@@ -1109,6 +1122,23 @@ pub fn reveal_file(path: String) -> Result<(), String> {
         c
     };
     command.spawn().map(|_| ()).map_err(|e| format!("Could not open the folder: {e}"))
+}
+
+/// Saves the relay address, access key and the name others see.
+#[tauri::command]
+pub fn remote_save(shared: S, server: String, key: String, name: String) -> Result<(), String> {
+    let result = shared.remote.set_server(&server, &key, &name);
+    if result.is_ok() {
+        shared.log(format!("remote: relay set to {}", shared.remote.server()));
+    }
+    shared.changed();
+    result
+}
+
+/// Checks an address and key against the relay without saving them.
+#[tauri::command]
+pub async fn remote_test(server: String, key: String) -> Result<remote::TestResult, String> {
+    Ok(Remote::test(&server, &key).await)
 }
 
 /// Sends `changed` to the window when something changed, at most every [`EMIT_INTERVAL`].

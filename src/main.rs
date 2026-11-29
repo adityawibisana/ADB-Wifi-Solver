@@ -11,6 +11,7 @@ mod mdns;
 mod net;
 mod pairing;
 mod qr;
+mod remote;
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -55,6 +56,8 @@ fn main() {
             app::get_logcat,
             app::save_logcat,
             app::reveal_file,
+            app::remote_save,
+            app::remote_test,
         ])
         .run(tauri::generate_context!())
         .expect("could not start adbqr");

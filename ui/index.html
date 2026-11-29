@@ -28,6 +28,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab" role="tab" data-tab="devices">Devices</button>
       <button class="tab" role="tab" data-tab="logcat">Logcat<span id="lc-badge" class="tab-badge" title="New crashes and ANRs" hidden></span></button>
+      <button class="tab" role="tab" data-tab="remote">Remote</button>
     </nav>
     <div id="adb" class="adb"></div>
   </header>
@@ -126,6 +127,16 @@
     </section>
   </main>
 
+  <main class="remote" id="tab-remote" hidden>
+    <section class="card rm-server">
+      <div class="card-head">
+        <h2>Relay server</h2>
+        <span id="rm-server-pill" class="pill"></span>
+      </div>
+      <div class="rm-body" id="rm-server"></div>
+    </section>
+  </main>
+
   <div class="lc-menu" id="lc-menu" hidden></div>
 
   <dialog id="lc-help" class="modal" aria-labelledby="lc-help-title">
@@ -177,5 +188,6 @@
 
   <script src="app.js"></script>
   <script src="logcat.js"></script>
+  <script src="remote.js"></script>
 </body>
 </html>
