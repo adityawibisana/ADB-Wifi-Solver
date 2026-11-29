@@ -6,6 +6,7 @@ mod app;
 mod finder;
 mod firewall;
 mod history;
+mod logcat;
 mod mdns;
 mod net;
 mod pairing;
@@ -50,6 +51,10 @@ fn main() {
             app::open_settings,
             app::firewall_networks,
             app::fix_firewall,
+            app::logcat_watch,
+            app::get_logcat,
+            app::save_logcat,
+            app::reveal_file,
         ])
         .run(tauri::generate_context!())
         .expect("could not start adbqr");

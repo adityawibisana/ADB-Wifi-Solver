@@ -703,6 +703,7 @@ function render() {
   renderDevices();
   renderLog();
   renderFirewall();
+  lcRender(); // logcat.js
 }
 
 let fetching = false;

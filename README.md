@@ -2,7 +2,7 @@
 
 Android Studio is somehow.... Sometimes works, sometimes doesn't work at all. So, this will fix that "sometimes". At least on my machine.
 
-`adbqr` is a small desktop app that shows a pairing QR code. Scan it on your phone and it pairs and connects ADB over Wi-Fi, no Android Studio needed. It also lists the devices connected over Wi-Fi and lets you disconnect and reconnect them, and can switch a phone plugged in over USB to Wi-Fi.
+`adbqr` is a small desktop app that shows a pairing QR code. Scan it on your phone and it pairs and connects ADB over Wi-Fi, no Android Studio needed. It also lists the devices connected over Wi-Fi and lets you disconnect and reconnect them, and can switch a phone plugged in over USB to Wi-Fi. The **Logcat** tab shows logcat from several phones at once in one view, with filters and a list of crashes.
 
 ![adbqr showing a pairing QR code and the list of devices](docs/app.png)
 
@@ -66,7 +66,48 @@ A phone plugged in with a USB cable, with USB debugging allowed, is listed under
 - **Android 11 and newer:** adbqr turns on **Wireless debugging** on the phone and connects to it. The first time on a Wi-Fi network, the phone may ask *Allow wireless debugging on this network?*; tap **Allow**. The phone then behaves like one paired with the QR code: Disconnect turns Wireless debugging off, and it shows up under **Available on Wi-Fi** when it's on but not connected.
 - **If that doesn't work** (older Android, the prompt isn't accepted within 30 seconds, or mDNS is blocked on the PC), adbqr falls back to `adb tcpip 5555` and connects to the phone's address on port 5555. That works on any Android version, but the connection doesn't survive a reboot, and until the phone restarts any PC on the network can try to connect on port 5555 (it still has to be allowed on the phone). The message after switching says which way was used.
 
+### Logcat
+
+The **Logcat** tab streams `adb logcat` from the phones you tick on the left, over Wi-Fi or USB (emulators too), into one list. Tick more than one phone and their lines are shown together, each with the phone's name and a colored bar. Unticking a phone stops its stream and hides its lines; ticking it again brings them back.
+
+![The Logcat tab with three phones streaming and a crash selected](docs/logcat.png)
+
+Each phone starts with its last 500 lines, then follows new ones. Lines are listed in the order they arrive, so the 500 older lines of a phone you tick come in as one block. Up to 100,000 lines are kept; the oldest are dropped after that. A phone that drops off (Wi-Fi lost, cable pulled, adb restarted) shows **Not connected** and picks up again on its own when it's back, starting after the last line it sent, so lines logged while it was away aren't lost as long as the phone still has them.
+
+**Filtering.** Everything filters as you type:
+
+- The **filter box** matches words against the tag and the message, ignoring case (**Aa** makes it match case). Every word has to match. Put `-` in front of a word to hide what it matches, and `|` between words to match either one. Field terms narrow it down:
+
+  | Term | Shows |
+  |---|---|
+  | `timeout` | lines whose tag or message contains *timeout* |
+  | `tag:OkHttp` | tags containing *OkHttp*; `tag=:OkHttp` is an exact match, `tag~:^Ok` a regular expression |
+  | `-tag:chatty` | everything except tags containing *chatty* |
+  | `msg~:user=\d+` | messages matching a regular expression |
+  | `package:com.example` | lines from that app's processes |
+  | `pid:1234`, `tid:1250` | one process or thread |
+  | `level:W` | warnings and worse |
+  | `dev:Pixel` | lines from phones whose name or serial contains *Pixel* |
+  | `is:crash` | crashes, native crashes and ANRs, with their stack traces |
+  | `is:stacktrace` | stack trace lines |
+  | `age:5m` | lines from the last 5 minutes (`s`, `m`, `h`, `d`) |
+
+  Quote values with spaces: `tag:"My Tag"`. With **.\*** on, the whole box is one regular expression, matched against the tag and the message. A broken expression is underlined in red and the last working filter stays in place. **?** shows the syntax.
+- **V D I W E F** sets the lowest level shown.
+- **App** shows only one app's processes, picked from the apps running on the ticked phones or typed. It keeps working when the app restarts with a new PID: adbqr watches ActivityManager's *Start proc* lines and reads each phone's process list every 5 seconds.
+- **Highlight** shows every line and marks the ones that match instead of hiding the rest; Enter and Shift+Enter in the box (or the arrows) go to the next and previous match. **Filter** shows only the matches; **Context** adds up to 10 lines before and after each one, from the same phone, dimmed.
+- **Right-click** a line to show only its tag, app or process, or to hide its tag.
+- **Saved filters** on the left keep the filter box, level and app under a name. *Crashes and ANRs* and *Errors only* are built in.
+
+![Filtering by app, with matches highlighted](docs/logcat-filter.png)
+
+**Crashes.** adbqr spots Java crashes (`FATAL EXCEPTION`), native crashes (`Fatal signal`) and ANRs as they come in and lists them on the left with the app and the exception, newest first. Click one to jump to it. They're also marked in red in the strip beside the scrollbar, along with Highlight matches; click the strip to jump. The **Logcat** tab shows a count of new crashes while you're on the Devices tab.
+
+**Reading and saving.** Click a line to see all of it below the list, with its phone, time, PID, TID, app and tag; Shift+click selects a range. **Copy** (or Ctrl+C) copies the selected lines, or every line shown if none are selected. **Save** writes the lines shown to `logcat-<date>-<time>.txt` in your Downloads folder. **Pause** freezes the list while lines keep arriving; **Resume** adds them. Scrolling up stops following new lines; **Jump to bottom** or End starts again. **Clear** empties the list; the phones keep streaming. Ctrl+F jumps to the filter box.
+
 ### Other controls
+
+- **Devices** and **Logcat** (top bar) switch between pairing and managing phones, and reading their logs. adbqr opens on the tab you used last.
 
 - **adb** (top bar): the adb that's in use. Click **Change** to point at a different `adb` or platform-tools folder.
 - **Show adb log** (bottom): every adb command adbqr ran and what it printed, with **Copy** and **Clear**. Useful when something goes wrong.
@@ -121,6 +162,8 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 4. Waits for the phone's `_adb-tls-connect` service and runs `adb connect` if adb doesn't connect on its own.
 
 Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs), with the mDNS client in [`src/mdns.rs`](src/mdns.rs), the ARP, gateway and port-scan helpers in [`src/net.rs`](src/net.rs), and the remembered phones in [`src/history.rs`](src/history.rs).
+
+The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page reads new lines a few times a second and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
 
 The window is built with [Tauri](https://tauri.app). The Rust side ([`src/`](src)) runs adb and does the pairing; the page in [`ui/`](ui) fetches the app's state from it and redraws whenever it changes.
 

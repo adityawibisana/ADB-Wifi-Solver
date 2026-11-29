@@ -25,12 +25,16 @@
       </svg>
       <span class="name">adbqr</span>
     </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" data-tab="devices">Devices</button>
+      <button class="tab" role="tab" data-tab="logcat">Logcat<span id="lc-badge" class="tab-badge" title="New crashes and ANRs" hidden></span></button>
+    </nav>
     <div id="adb" class="adb"></div>
   </header>
 
   <div id="banner"></div>
 
-  <main class="grid">
+  <main class="grid" id="tab-devices">
     <section class="card pair">
       <div class="card-head">
         <h2>Pair a phone</h2>
@@ -50,6 +54,112 @@
     </section>
   </main>
 
+  <main class="logcat" id="tab-logcat" hidden>
+    <aside class="lc-side">
+      <div class="section-label">Phones</div>
+      <div id="lc-phones"></div>
+      <div class="section-label lc-head">
+        <span>Crashes <span id="lc-crash-count" class="count bad" hidden></span></span>
+        <button class="link-btn" data-lc="clear-crashes" id="lc-clear-crashes" hidden>Clear</button>
+      </div>
+      <div id="lc-crashes"></div>
+      <div class="section-label">Saved filters</div>
+      <div id="lc-presets"></div>
+    </aside>
+
+    <section class="lc-main">
+      <div class="lc-toolbar">
+        <div class="lc-search" id="lc-search">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+          <input id="lc-query" type="text" spellcheck="false" autocomplete="off"
+            placeholder="Filter: text, tag:Name, -tag:chatty, level:W, is:crash">
+          <span id="lc-nav" class="lc-nav" hidden>
+            <span id="lc-match-count"></span>
+            <button class="lc-icon" data-lc="prev-match" title="Previous match (Shift+Enter)"><svg viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></svg></button>
+            <button class="lc-icon" data-lc="next-match" title="Next match (Enter)"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+          </span>
+          <button class="lc-toggle" data-lc="regex" title="Regular expression: the whole box is one regex, matched against tag and message">.*</button>
+          <button class="lc-toggle" data-lc="case" title="Match case">Aa</button>
+          <button class="lc-toggle" data-lc="help" title="Filter syntax">?</button>
+        </div>
+        <div class="seg lc-levels" id="lc-levels" title="Lowest level to show"></div>
+      </div>
+
+      <div class="lc-toolbar sub">
+        <div class="seg" id="lc-mode">
+          <button data-lc="mode" data-mode="filter" title="Show only lines that match">Filter</button>
+          <button data-lc="mode" data-mode="highlight" title="Show every line and mark the ones that match">Highlight</button>
+        </div>
+        <label class="field" title="Also show this many lines before and after each match, from the same phone">Context
+          <select id="lc-ctx">
+            <option value="0">None</option>
+            <option value="1">±1</option>
+            <option value="3">±3</option>
+            <option value="5">±5</option>
+            <option value="10">±10</option>
+          </select>
+        </label>
+        <label class="field lc-app" title="Show only this app's processes. Keeps working when the app restarts with a new PID.">App
+          <input id="lc-pkg" type="text" list="lc-pkgs" spellcheck="false" autocomplete="off" placeholder="All apps">
+          <datalist id="lc-pkgs"></datalist>
+        </label>
+        <span class="spacer"></span>
+        <button class="btn small" data-lc="pause" id="lc-pause" title="Stop the view from changing. Lines keep arriving and show up when you resume.">Pause</button>
+        <button class="btn small" data-lc="clear" title="Clear the view. The phones keep streaming.">Clear</button>
+        <button class="btn small" data-lc="copy" id="lc-copy" title="Copy the selected lines, or every line shown">Copy</button>
+        <button class="btn small" data-lc="save" title="Save the lines shown to a .txt file in Downloads">Save</button>
+      </div>
+
+      <div class="lc-list-wrap">
+        <div class="lc-list" id="lc-list" tabindex="0">
+          <div class="lc-spacer" id="lc-spacer"></div>
+          <div class="lc-rows" id="lc-rows"></div>
+        </div>
+        <canvas class="lc-marks" id="lc-marks" title="Crashes and matches. Click to jump."></canvas>
+        <div class="lc-empty" id="lc-empty" hidden></div>
+        <button class="btn small lc-jump" data-lc="tail" id="lc-jump" hidden>
+          <svg viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg> Jump to bottom</button>
+      </div>
+
+      <div class="lc-detail" id="lc-detail" hidden></div>
+      <div class="lc-status" id="lc-status"></div>
+    </section>
+  </main>
+
+  <div class="lc-menu" id="lc-menu" hidden></div>
+
+  <dialog id="lc-help" class="modal" aria-labelledby="lc-help-title">
+    <div class="modal-head">
+      <h2 id="lc-help-title">Filtering logcat</h2>
+      <button class="icon-btn" data-lc="close-help" title="Close"><svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <p class="sub">Words match the tag or the message, ignoring case unless <b>Aa</b> is on. Every term must match;
+        <code>|</code> between terms means <i>or</i>. Put a <code>-</code> in front of a term to exclude what it matches.
+        Quote values with spaces: <code>tag:"My Tag"</code>.</p>
+      <table class="lc-syntax">
+        <tr><td><code>timeout</code></td><td>Tag or message contains <i>timeout</i></td></tr>
+        <tr><td><code>tag:Okhttp</code></td><td>Tag contains <i>Okhttp</i>. <code>tag=:</code> is an exact match, <code>tag~:</code> a regex</td></tr>
+        <tr><td><code>-tag:chatty</code></td><td>Hide tags containing <i>chatty</i></td></tr>
+        <tr><td><code>msg~:user=\d+</code></td><td>Message matches a regex</td></tr>
+        <tr><td><code>package:com.example</code></td><td>Lines from this app's processes</td></tr>
+        <tr><td><code>pid:1234</code> <code>tid:1250</code></td><td>One process or thread</td></tr>
+        <tr><td><code>level:W</code></td><td>Warnings and worse (V D I W E F)</td></tr>
+        <tr><td><code>dev:Pixel</code></td><td>Lines from phones whose name or serial contains <i>Pixel</i></td></tr>
+        <tr><td><code>is:crash</code></td><td>Crashes, native crashes and ANRs, with their stack traces</td></tr>
+        <tr><td><code>is:stacktrace</code></td><td>Stack trace lines</td></tr>
+        <tr><td><code>age:5m</code></td><td>Lines from the last 5 minutes (<code>s</code>, <code>m</code>, <code>h</code>, <code>d</code>)</td></tr>
+        <tr><td><code>tag:Net | is:crash</code></td><td>Either one</td></tr>
+      </table>
+      <p class="sub">With <b>.*</b> on, the whole box is one regular expression, matched against the tag and the message.</p>
+      <p class="sub"><b>Highlight</b> keeps every line and marks the matches; Enter and Shift+Enter in the box go to the
+        next and previous one. <b>Context</b> also shows lines around each match from the same phone. Right-click a line
+        to filter by its tag, app or process. <kbd>Ctrl</kbd>+<kbd>F</kbd> jumps to the box, <kbd>Ctrl</kbd>+<kbd>C</kbd> copies
+        the selected lines (Shift+click selects a range), <kbd>End</kbd> goes back to following new lines.</p>
+    </div>
+    <div class="modal-foot"><button class="btn" data-lc="close-help">Close</button></div>
+  </dialog>
+
   <footer class="log" id="log">
     <div class="log-bar">
       <button class="link-btn" data-action="toggle-log">
@@ -66,5 +176,6 @@
   <dialog id="fw-dialog" class="modal" aria-labelledby="fw-title"></dialog>
 
   <script src="app.js"></script>
+  <script src="logcat.js"></script>
 </body>
 </html>
