@@ -22,7 +22,7 @@ Docker (from the repo root):
 
 ```sh
 docker build -f relay/Dockerfile -t adbqr-relay .
-docker run -d -p 8080:8080 -v $PWD/relay.toml:/etc/adbqr-relay/relay.toml:ro adbqr-relay
+docker run -d -p 8080:8080 -p 8080:8080/udp -v $PWD/relay.toml:/etc/adbqr-relay/relay.toml:ro adbqr-relay
 ```
 
 Put TLS in front, for example with Caddy:
@@ -34,6 +34,14 @@ relay.example.com {
 ```
 
 Clients then use `wss://relay.example.com`. Health check: `GET /healthz`.
+
+## Direct connections
+
+The relay also answers a small UDP request on the same port (`udp` in `relay.toml`, or `ADBQR_RELAY_UDP`; `off`
+turns it off): it tells each adbqr its public address. With that, two adbqr PCs try to connect to each other
+directly over QUIC and the session's data skips the relay. The reverse proxy doesn't carry UDP, so open the port on
+the relay's host (and map it in Docker, as above). Without it, direct connections still work between PCs on the same
+network; everything else goes through the relay as before.
 
 ## Access keys
 

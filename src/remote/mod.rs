@@ -12,6 +12,7 @@ mod bridge;
 mod client;
 mod config;
 mod connect;
+mod direct;
 mod e2e;
 mod phone;
 mod share;
@@ -89,6 +90,8 @@ struct Active {
     sent: Arc<AtomicU64>,
     received: Arc<AtomicU64>,
     stop: Arc<Notify>,
+    /// Going over the direct path, not the relay.
+    direct: bool,
 }
 
 /// A developer waiting for the owner's Allow / Deny.
@@ -116,6 +119,10 @@ struct LinkState {
     text: String,
     /// Tunnels open now.
     active: usize,
+    /// How the last tunnel goes: `direct` or `relay`.
+    path: &'static str,
+    /// After a direct connection didn't work, don't try again for a while: each try costs a few seconds.
+    skip_direct_until: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -157,6 +164,8 @@ pub struct Dto {
     name: String,
     /// Shown when the name is empty.
     default_name: String,
+    /// Direct connections are allowed.
+    direct: bool,
     /// Server and key are saved, so sharing and connecting can start.
     configured: bool,
     relay: RelayStatus,
@@ -185,6 +194,7 @@ struct ShareDto {
 #[serde(rename_all = "camelCase")]
 struct SessionDto {
     who: String,
+    direct: bool,
     since: u64,
     sent: u64,
     received: u64,
@@ -223,6 +233,8 @@ struct SavedDto {
     state: &'static str,
     text: String,
     active: usize,
+    /// `direct` or `relay` while connected.
+    path: &'static str,
 }
 
 fn now() -> u64 {
@@ -375,6 +387,7 @@ impl Remote {
                     .filter(|a| a.share == s.id)
                     .map(|a| SessionDto {
                         who: a.who.clone(),
+                        direct: a.direct,
                         since: a.since,
                         sent: a.sent.load(Ordering::Relaxed),
                         received: a.received.load(Ordering::Relaxed),
@@ -422,6 +435,7 @@ impl Remote {
                     state: if s.connect && !link.state.is_empty() { link.state } else if s.connect { "connecting" } else { "off" },
                     text: link.text,
                     active: link.active,
+                    path: link.path,
                 }
             })
             .collect();
@@ -431,6 +445,7 @@ impl Remote {
             key: c.key.clone(),
             name: c.name.clone(),
             default_name: config::computer_name(),
+            direct: !c.relay_only,
             configured: !c.server.is_empty() && AccessKey::parse(&c.key).is_ok(),
             relay: self.relay.lock().unwrap().clone(),
             shares,
@@ -471,6 +486,17 @@ impl Remote {
             Err(e @ client::Error::Key) => TestResult::failed(Some("key"), e.to_string()),
             Err(e) => TestResult::failed(None, e.to_string()),
         }
+    }
+
+    /// Allows or stops direct connections. Takes effect for new tunnels.
+    pub fn set_direct_connections(&self, on: bool) -> Result<(), String> {
+        self.config.lock().unwrap().relay_only = !on;
+        for link in self.links.lock().unwrap().values_mut() {
+            link.skip_direct_until = None;
+        }
+        self.save()?;
+        self.changed();
+        Ok(())
     }
 
     // ---------- sharing ----------

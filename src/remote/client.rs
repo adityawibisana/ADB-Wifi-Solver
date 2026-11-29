@@ -81,7 +81,10 @@ pub async fn connect(server: &str, key: &AccessKey) -> Result<Ws, Error> {
     };
     let not_relay = || Error::Address(format!("{server} answered, but it isn't an adbqr relay."));
     let challenge = match recv(&mut ws).await {
-        Ok(Some(Msg::Challenge { challenge, .. })) => auth::decode(&challenge).ok_or_else(not_relay)?,
+        Ok(Some(Msg::Challenge { challenge, udp_port, .. })) => {
+            remember_udp(server, udp_port);
+            auth::decode(&challenge).ok_or_else(not_relay)?
+        }
         Ok(_) => return Err(not_relay()),
         Err(e) => return Err(e),
     };
@@ -127,6 +130,25 @@ pub async fn join(server: &str, key: &AccessKey, request: &Msg) -> Result<Ws, Jo
         Ok(other) => Err(JoinError::Relay(Error::Other(format!("Unexpected reply from the relay: {other:?}")))),
         Err(e) => Err(JoinError::Relay(e)),
     }
+}
+
+/// Relay address -> its UDP helper's port, as last announced.
+static UDP_PORTS: std::sync::Mutex<Vec<(String, Option<u16>)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_udp(server: &str, port: Option<u16>) {
+    let mut ports = UDP_PORTS.lock().unwrap();
+    ports.retain(|(s, _)| s != server);
+    ports.push((server.to_string(), port));
+}
+
+/// The relay's UDP address helper, if it announced one: its host from the address, and the announced port. IPv4,
+/// to match the direct path's socket.
+pub async fn relay_udp(server: &str) -> Option<std::net::SocketAddr> {
+    let port = UDP_PORTS.lock().unwrap().iter().find(|(s, _)| s == server).and_then(|(_, p)| *p)?;
+    let uri: Uri = server.parse().ok()?;
+    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']').to_string();
+    let mut found = tokio::net::lookup_host((host.as_str(), port)).await.ok()?;
+    found.find(|a| a.is_ipv4())
 }
 
 pub async fn send(ws: &mut Ws, msg: &Msg) -> Result<(), Error> {
@@ -211,7 +233,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let challenge = auth::new_challenge();
-                    let hello = Msg::Challenge { version: 1, challenge: auth::encode(&challenge), key_id_hint: None };
+                    let hello = Msg::Challenge { version: 1, challenge: auth::encode(&challenge), key_id_hint: None, udp_port: Some(9) };
                     ws.send(Message::Text(hello.to_json().into())).await.unwrap();
                     let Some(Ok(Message::Text(text))) = ws.next().await else { return };
                     let Ok(Msg::Auth { proof, .. }) = Msg::from_json(text.as_str()) else { return };
@@ -232,6 +254,8 @@ mod tests {
         let key = AccessKey::generate();
         let server = fake_relay(key.clone()).await;
         assert!(connect(&server, &key).await.is_ok());
+        // It announced its UDP helper on port 9 of the same host.
+        assert_eq!(relay_udp(&server).await, Some("127.0.0.1:9".parse().unwrap()));
     }
 
     #[tokio::test]

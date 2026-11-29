@@ -3,6 +3,11 @@
 # Address to listen on. Put a TLS reverse proxy (Caddy, nginx) in front so clients use wss://.
 listen = "0.0.0.0:8080"
 
+# UDP port for the direct-connection helper: adbqr asks it for its public address so two PCs can connect to each
+# other directly and skip the relay. Defaults to the same address as `listen` (UDP). Open it in the firewall; a
+# TCP reverse proxy doesn't carry it. "off" turns it off and everything goes through the relay.
+# udp = "0.0.0.0:8080"
+
 # Access keys. Any of them lets a client use the relay. Make one with `adbqr-relay gen-key`.
 # Any string of 32+ characters works too.
 # To rotate: add the new key, update your adbqr installs, then remove the old one.

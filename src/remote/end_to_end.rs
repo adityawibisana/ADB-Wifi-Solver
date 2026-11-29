@@ -177,12 +177,21 @@ async fn end_to_end() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut adb = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     wait_for("the owner to see the session", || owner.dto().shares[0].sessions.iter().any(|s| s.who == "Dev PC")).await;
+    // Both on one PC, so the direct path works and the data skips the relay.
+    assert!(owner.dto().shares[0].sessions[0].direct, "expected a direct path");
     adb.write_all(&data).await.unwrap();
     let mut back = vec![0u8; data.len()];
     adb.read_exact(&mut back).await.unwrap();
     assert_eq!(back, data);
+    assert_eq!(dev.dto().saved[0].path, "direct");
     drop(adb);
     wait_for("the session to end", || owner.dto().shares[0].sessions.is_empty()).await;
+
+    // With direct connections off, the same goes through the relay.
+    dev.set_direct_connections(false).unwrap();
+    assert_eq!(round_trip(port, &data[..50_000]).await.unwrap(), &data[..50_000]);
+    assert_eq!(dev.dto().saved[0].path, "relay");
+    dev.set_direct_connections(true).unwrap();
 
     // Pairing again with the code while already agreed doesn't ask again.
     let (ok, text) = pair(&owner, &dev, &code, None).await;

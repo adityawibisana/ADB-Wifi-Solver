@@ -24,7 +24,7 @@ async fn start(keys: KeyStore) -> SocketAddr {
 async fn connect(addr: SocketAddr) -> (Client, Vec<u8>) {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
     match recv(&mut ws).await {
-        Msg::Challenge { version, challenge, key_id_hint } => {
+        Msg::Challenge { version, challenge, key_id_hint, .. } => {
             assert_eq!(version, PROTOCOL_VERSION);
             assert_eq!(key_id_hint, None);
             (ws, auth::decode(&challenge).unwrap())

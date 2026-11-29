@@ -3,7 +3,7 @@
 
 use super::config::Saved;
 use super::share::{Hello, PairReply, Ready, APPROVAL_TIMEOUT};
-use super::{client, e2e, local_addr, now, LinkState, Pairing, Remote};
+use super::{client, direct, e2e, local_addr, now, LinkState, Pairing, Remote};
 use adbqr_proto::{error, Msg};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 /// Waits between `adb connect` tries that fail, doubling up to the maximum.
 const RETRY_FIRST: Duration = Duration::from_secs(3);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// After a direct connection fails, use only the relay for this long.
+const SKIP_DIRECT: Duration = Duration::from_secs(600);
 /// The owner's PC may need a while for `adb tcpip`.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -111,7 +113,7 @@ pub fn start(remote: &Arc<Remote>, share: &str) {
     if let Some(old) = remote.link_tasks.lock().unwrap().remove(share) {
         old.abort();
     }
-    remote.set_link(share, |l| *l = LinkState { state: "connecting", text: "Starting...".into(), active: 0 });
+    remote.set_link(share, |l| *l = LinkState { state: "connecting", text: "Starting...".into(), ..LinkState::default() });
     let task = tauri::async_runtime::spawn(link(remote.clone(), share.to_string()));
     remote.link_tasks.lock().unwrap().insert(share.to_string(), task);
 }
@@ -121,7 +123,7 @@ pub fn stop(remote: &Arc<Remote>, share: &str) {
     if let Some(task) = remote.link_tasks.lock().unwrap().remove(share) {
         task.abort();
     }
-    remote.set_link(share, |l| *l = LinkState { state: "off", text: String::new(), active: 0 });
+    remote.set_link(share, |l| *l = LinkState { state: "off", ..LinkState::default() });
     let (Some(saved), Some(host)) = (remote.saved_of(share), remote.host().cloned()) else { return };
     std::thread::spawn(move || {
         if let Some(adb) = host.adb() {
@@ -147,7 +149,7 @@ async fn link(remote: Arc<Remote>, share: String) {
         Err(_) => {
             // Something else took the port; move to another one.
             let Ok(l) = TcpListener::bind("127.0.0.1:0").await else {
-                remote.set_link(&share, |l| *l = LinkState { state: "error", text: "No free local port.".into(), active: 0 });
+                remote.set_link(&share, |l| *l = LinkState { state: "error", text: "No free local port.".into(), ..LinkState::default() });
                 return;
             };
             let port = l.local_addr().map(|a| a.port()).unwrap_or_default();
@@ -267,13 +269,28 @@ async fn carry(remote: &Arc<Remote>, share: &str, tcp: TcpStream) -> Result<(), 
     if let Some(e) = ready.error {
         return Err(format!("On {owner}'s PC: {e}"));
     }
+    let skip = remote.links.lock().unwrap().get(share).and_then(|l| l.skip_direct_until).is_some_and(|t| Instant::now() < t);
+    let enabled = !remote.config.lock().unwrap().relay_only && !skip;
+    let relay_udp = if enabled { client::relay_udp(&server).await } else { None };
+    let direct_link = direct::developer_path(&mut ws, &channel, relay_udp, enabled).await.map_err(|e| format!("{title}: {e}"))?;
+    let direct = direct_link.is_some();
     remote.set_link(share, |l| {
         if l.state == "error" {
             l.state = "connecting";
         }
         l.text = String::new();
+        l.path = if direct { "direct" } else { "relay" };
+        if enabled && !direct {
+            l.skip_direct_until = Some(Instant::now() + SKIP_DIRECT);
+        }
     });
-    e2e::pump(ws, channel, tcp, Arc::default(), Arc::default()).await;
+    match direct_link {
+        Some(quic) => {
+            let _ = ws.close(None).await;
+            e2e::pump(quic, channel, tcp, Arc::default(), Arc::default()).await;
+        }
+        None => e2e::pump(ws, channel, tcp, Arc::default(), Arc::default()).await,
+    }
     Ok(())
 }
 

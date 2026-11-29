@@ -93,7 +93,11 @@ function rmRenderServer() {
       <button class="btn primary" data-rm="save" ${rm.dirty ? "" : "disabled"}>Save</button>
       <button class="btn" data-rm="test" ${rm.testing ? "disabled" : ""}>Test connection</button>
     </div>
-    ${result}`);
+    ${result}
+    ${rmError("server")}
+    <label class="field check rm-direct" title="${esc(rmDirectPathTip)}">
+      <input type="checkbox" data-rm-change="direct-connections" ${r.direct ? "checked" : ""}>
+      Connect directly when possible</label>`);
   // Filled in here rather than in the HTML, so a re-render doesn't undo typing.
   const values = typed || r;
   for (const [id, value] of [["rm-server-addr", values.server], ["rm-key", values.key], ["rm-name", values.name]]) {
@@ -185,7 +189,7 @@ function rmShareItem(s) {
   else status = `<span class="tag ok">Sharing</span>`;
 
   const sessions = s.sessions.map((x) => `<div class="rm-session">${icons.plug}
-      <span><b>${esc(x.who)}</b> is connected · ${rmSince(x.since)} · ${rmBytes(x.received)} to the phone, ${rmBytes(x.sent)} back</span></div>`).join("");
+      <span><b>${esc(x.who)}</b> is connected ${x.direct ? "directly" : "through the relay"} · ${rmSince(x.since)} · ${rmBytes(x.received)} to the phone, ${rmBytes(x.sent)} back</span></div>`).join("");
   const agreed = s.agreed.length
     ? s.agreed.map((a) => `<div class="rm-agreed">
         <div class="rm-agreed-info"><span class="name">${esc(a.name)}</span>
@@ -221,6 +225,11 @@ function rmShareItem(s) {
   </div>`;
 }
 
+const rmDirectPathTip =
+  "The two PCs try to reach each other directly over UDP (QUIC), so data skips the relay: faster, and no relay " +
+  "bandwidth. Works on the same network and behind most home routers; when it doesn't, the relay carries it as " +
+  "before. Either way it's end-to-end encrypted. Both PCs need this on.";
+
 const rmDirectTip =
   "Off (recommended): adbqr answers the other PC's adb itself and passes everything to this PC's adb, so nothing " +
   "changes on the phone and it works over USB, Wi-Fi or Wireless debugging. " +
@@ -228,6 +237,9 @@ const rmDirectTip =
   "too, but port 5555 is open on the phone's network while sharing, and Wireless debugging connections can't be used.";
 
 document.addEventListener("change", (e) => {
+  if (e.target.dataset.rmChange === "direct-connections") {
+    rmRun("server", "remote_set_direct_connections", { on: e.target.checked });
+  }
   if (e.target.dataset.rmChange === "direct") {
     rmRun("share", "remote_set_direct", { id: e.target.dataset.id, on: e.target.checked });
   }
@@ -238,7 +250,7 @@ document.addEventListener("change", (e) => {
 /** A remote phone's short status, and the longer explanation shown under it. */
 function rmSavedStatus(x) {
   switch (x.state) {
-    case "connected": return { text: "Connected", cls: "ok", dot: "" };
+    case "connected": return { text: x.path === "direct" ? "Connected directly" : "Connected through the relay", cls: "ok", dot: "" };
     case "unauthorized": return { text: "Waiting for the phone", cls: "warn", dot: "warn", note: x.text, noteCls: "warn" };
     case "error": return { text: "Can't connect", cls: "bad", dot: "warn", note: x.text, noteCls: "error" };
     case "off": return { text: "Disconnected", cls: "", dot: "off" };
@@ -332,7 +344,8 @@ function rmRenderBanner() {
   for (const s of state.remote.shares) {
     for (const x of s.sessions) {
       html += `<div class="banner live">${icons.plug}
-        <span class="text"><b>${esc(x.who)}</b> is debugging ${esc(deviceTitle(s.phone, s.phone.serialno))} remotely · ${rmSince(x.since)}
+        <span class="text"><b>${esc(x.who)}</b> is debugging ${esc(deviceTitle(s.phone, s.phone.serialno))} remotely
+          (${x.direct ? "direct" : "through the relay"}) · ${rmSince(x.since)}
           · ${rmBytes(x.received)} to the phone, ${rmBytes(x.sent)} back</span>
         <button class="btn small danger" data-rm="stop-share" data-id="${esc(s.id)}" title="Ends the session and stops sharing this phone">Stop</button>
       </div>`;

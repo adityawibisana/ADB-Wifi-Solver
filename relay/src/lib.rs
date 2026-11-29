@@ -30,6 +30,7 @@ use tracing::{info, warn};
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 /// Environment variables that override or add to the config file.
 pub const ENV_LISTEN: &str = "ADBQR_RELAY_LISTEN";
+pub const ENV_UDP: &str = "ADBQR_RELAY_UDP";
 pub const ENV_KEYS: &str = "ADBQR_RELAY_KEYS";
 /// Largest WebSocket message after auth. Data frames will be chunked well below this.
 const MAX_MESSAGE: usize = 1 << 20;
@@ -38,6 +39,7 @@ const MAX_MESSAGE: usize = 1 << 20;
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listen: Option<String>,
+    udp: Option<String>,
     #[serde(default)]
     keys: Vec<String>,
 }
@@ -45,6 +47,8 @@ struct FileConfig {
 #[derive(Debug)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// Where the UDP address helper for direct connections listens; `None` turns it off.
+    pub udp: Option<SocketAddr>,
     pub keys: Vec<AccessKey>,
 }
 
@@ -52,9 +56,25 @@ impl Config {
     /// Builds the config from the file's text (empty if there's no file) and the two environment variables.
     /// `ADBQR_RELAY_LISTEN` replaces `listen`; `ADBQR_RELAY_KEYS` (comma-separated) adds to `keys`.
     pub fn parse(toml_text: &str, env_listen: Option<&str>, env_keys: Option<&str>) -> Result<Config, String> {
+        Config::parse_with_udp(toml_text, env_listen, env_keys, None)
+    }
+
+    /// [`Config::parse`] plus `ADBQR_RELAY_UDP`, which replaces `udp`. `udp` defaults to the listen address (same
+    /// port, UDP); `"off"` turns the helper off.
+    pub fn parse_with_udp(
+        toml_text: &str,
+        env_listen: Option<&str>,
+        env_keys: Option<&str>,
+        env_udp: Option<&str>,
+    ) -> Result<Config, String> {
         let file: FileConfig = toml::from_str(toml_text).map_err(|e| format!("config: {e}"))?;
         let listen = env_listen.map(str::to_string).or(file.listen).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
-        let listen = listen.parse().map_err(|e| format!("listen address {listen:?}: {e}"))?;
+        let listen: SocketAddr = listen.parse().map_err(|e| format!("listen address {listen:?}: {e}"))?;
+        let udp = match env_udp.map(str::to_string).or(file.udp) {
+            None => Some(listen),
+            Some(u) if u.eq_ignore_ascii_case("off") => None,
+            Some(u) => Some(u.parse().map_err(|e| format!("udp address {u:?}: {e}"))?),
+        };
         let env_keys = env_keys.unwrap_or("").split(',').map(str::trim).filter(|k| !k.is_empty());
         let mut keys: Vec<AccessKey> = Vec::new();
         for (i, text) in file.keys.iter().map(String::as_str).chain(env_keys).enumerate() {
@@ -66,7 +86,7 @@ impl Config {
         if keys.is_empty() {
             return Err(format!("no access keys; add one to `keys` or {ENV_KEYS} (make one with `adbqr-relay gen-key`)"));
         }
-        Ok(Config { listen, keys })
+        Ok(Config { listen, udp, keys })
     }
 
     /// Reads `path` if given, otherwise `relay.toml` in the current folder if it exists, plus the environment.
@@ -81,7 +101,9 @@ impl Config {
         };
         let env_listen = std::env::var(ENV_LISTEN).ok();
         let env_keys = std::env::var(ENV_KEYS).ok();
-        Ok((Config::parse(&text, env_listen.as_deref(), env_keys.as_deref())?, path))
+        let env_udp = std::env::var(ENV_UDP).ok();
+        let config = Config::parse_with_udp(&text, env_listen.as_deref(), env_keys.as_deref(), env_udp.as_deref())?;
+        Ok((config, path))
     }
 }
 
@@ -180,6 +202,8 @@ pub struct Relay {
     pub keys: KeyStore,
     pub auth_timeout: Duration,
     pub accept_timeout: Duration,
+    /// Announced to clients so they can find their public address for direct connections.
+    pub udp_port: Option<u16>,
     hub: Arc<Mutex<Hub>>,
     next_conn: Arc<AtomicU64>,
 }
@@ -190,6 +214,7 @@ impl Relay {
             keys,
             auth_timeout: adbqr_proto::AUTH_TIMEOUT,
             accept_timeout: ACCEPT_TIMEOUT,
+            udp_port: None,
             hub: Arc::default(),
             next_conn: Arc::default(),
         }
@@ -206,6 +231,21 @@ pub fn router(relay: Relay) -> Router {
 pub async fn serve(listener: TcpListener, relay: Relay, shutdown: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
     let app = router(relay).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+}
+
+/// Answers "what's my address" datagrams, so two PCs behind NAT can find the public address to give each other for
+/// a direct connection. Answers only well-formed, full-size requests, with something no bigger.
+pub async fn udp_helper(socket: tokio::net::UdpSocket) {
+    let mut buf = [0u8; 512];
+    loop {
+        let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
+        if n != adbqr_proto::REFLECT_LEN || !buf.starts_with(adbqr_proto::REFLECT_MAGIC) {
+            continue;
+        }
+        let mut reply = adbqr_proto::REFLECT_MAGIC.to_vec();
+        reply.extend_from_slice(from.to_string().as_bytes());
+        let _ = socket.send_to(&reply, from).await;
+    }
 }
 
 /// The client's address for the log: the first `X-Forwarded-For` entry when behind a reverse proxy.
@@ -232,7 +272,12 @@ async fn close(mut ws: WebSocket, code: u16, reason: &'static str) {
 
 async fn connection(mut ws: WebSocket, peer: String, relay: Relay) {
     let challenge = auth::new_challenge();
-    let hello = Msg::Challenge { version: PROTOCOL_VERSION, challenge: auth::encode(&challenge), key_id_hint: None };
+    let hello = Msg::Challenge {
+        version: PROTOCOL_VERSION,
+        challenge: auth::encode(&challenge),
+        key_id_hint: None,
+        udp_port: relay.udp_port,
+    };
     if !send(&mut ws, &hello).await {
         return;
     }
@@ -455,6 +500,11 @@ mod tests {
         let text = format!("listen = \"127.0.0.1:9000\"\nkeys = [\"{}\", \"{}\"]\n", key('a'), key('b'));
         let config = Config::parse(&text, None, None).unwrap();
         assert_eq!(config.listen, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(config.udp, Some(config.listen), "UDP helper on the same port by default");
+        let off = Config::parse_with_udp(&text, None, None, Some("off")).unwrap();
+        assert_eq!(off.udp, None);
+        let moved = Config::parse_with_udp(&text, None, None, Some("0.0.0.0:3478")).unwrap();
+        assert_eq!(moved.udp, Some("0.0.0.0:3478".parse().unwrap()));
         assert_eq!(config.keys.len(), 2);
 
         let env_keys = format!(" {} , {},", key('c'), key('a'));

@@ -3,7 +3,7 @@ use adbqr_relay::{watch_config, Config, KeyStore, Relay};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const USAGE: &str = "\
 adbqr-relay: WebSocket relay for adbqr remote debugging
@@ -15,6 +15,8 @@ Usage:
 Environment:
   ADBQR_RELAY_LISTEN   Listen address, overrides `listen` (default 0.0.0.0:8080)
   ADBQR_RELAY_KEYS     Comma-separated access keys, added to `keys`
+  ADBQR_RELAY_UDP      UDP address helper for direct connections, overrides `udp`
+                       (default: the listen address; off turns it off)
 
 Keys in the config file are reloaded when the file changes, so keys can be rotated without a restart.";
 
@@ -62,7 +64,18 @@ async fn main() -> ExitCode {
         }
     };
     info!("listening on {} with {} key(s)", config.listen, keys.get().len());
-    if let Err(e) = adbqr_relay::serve(listener, Relay::new(keys), shutdown()).await {
+    let mut relay = Relay::new(keys);
+    if let Some(udp) = config.udp {
+        match tokio::net::UdpSocket::bind(udp).await {
+            Ok(socket) => {
+                info!("direct-connection helper on udp {udp}");
+                relay.udp_port = Some(udp.port());
+                tokio::spawn(adbqr_relay::udp_helper(socket));
+            }
+            Err(e) => warn!("no direct-connection helper: can't listen on udp {udp}: {e}"),
+        }
+    }
+    if let Err(e) = adbqr_relay::serve(listener, relay, shutdown()).await {
         error!("{e}");
         return ExitCode::FAILURE;
     }
