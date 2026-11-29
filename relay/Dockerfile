@@ -13,5 +13,6 @@ COPY --from=build /src/relay/target/release/adbqr-relay /usr/local/bin/adbqr-rel
 USER nobody
 EXPOSE 8080 8080/udp
 HEALTHCHECK CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+# Reads /etc/adbqr-relay/relay.toml if it's mounted, else only the ADBQR_RELAY_* environment variables.
+WORKDIR /etc/adbqr-relay
 ENTRYPOINT ["adbqr-relay"]
-CMD ["--config", "/etc/adbqr-relay/relay.toml"]
