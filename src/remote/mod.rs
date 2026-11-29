@@ -1,18 +1,125 @@
-//! Remote debugging through a relay (issue #2). For now: the relay settings and testing them.
+//! Remote debugging through a relay (issue #2).
+//!
+//! **Sharing** (the phone's owner): each shared phone has a permanent 6-digit code. A developer who enters it is
+//! shown to the owner, who allows or denies them; allowed developers become the phone's agreed devices and later
+//! reconnect without asking. See [`share`].
+//!
+//! **Connecting** (the developer): after pairing, adbqr listens on `127.0.0.1:<port>` and runs `adb connect` to it,
+//! so the remote phone is an ordinary adb device. Each TCP connection adb opens becomes an end-to-end encrypted
+//! tunnel through the relay to the phone's adbd. See [`connect`].
 
 mod client;
 mod config;
+mod connect;
+mod e2e;
+mod phone;
+mod share;
+#[cfg(test)]
+mod end_to_end;
 
+use crate::adb::Adb;
 use adbqr_proto::auth::AccessKey;
-use config::Config;
+use adbqr_proto::ShareEntry;
+use config::{Config, IdentityKeys, Share};
+pub use config::Phone;
+use e2e::Identity;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{oneshot, Notify};
+
+/// What the remote code needs from the rest of the app.
+pub trait Host: Send + Sync + 'static {
+    fn adb(&self) -> Option<Adb>;
+    /// adb serial of the connected phone with this serial number, USB first.
+    fn serial_for(&self, serialno: &str) -> Option<String>;
+    /// State of a device in adb's last device list (`device`, `offline`, `unauthorized`), if it's listed.
+    fn device_state(&self, serial: &str) -> Option<String>;
+    /// What the app knows about a connected phone.
+    fn phone(&self, serialno: &str) -> Option<Phone>;
+    fn log(&self, line: String);
+    fn changed(&self);
+
+    /// Makes the phone's adbd reachable on a local port: returns its adb serial, the port, and whether this turned
+    /// on `adb tcpip`. Blocks.
+    fn prepare_phone(&self, serialno: &str) -> Result<(String, u16, bool), String> {
+        let adb = self.adb().ok_or("adb wasn't found on the owner's PC.")?;
+        let serial = self.serial_for(serialno).ok_or("The phone isn't connected to the owner's PC.")?;
+        let (port, enabled) = phone::prepare(&adb, &serial)?;
+        Ok((serial, port, enabled))
+    }
+
+    /// Undoes [`Host::prepare_phone`]'s port forward. Blocks.
+    fn release_phone(&self, serial: &str, port: u16) {
+        if let Some(adb) = self.adb() {
+            phone::remove_forward(&adb, serial, port);
+        }
+    }
+}
+
+/// The sharer's connection to the relay.
+#[derive(Clone, Serialize, Default)]
+pub struct RelayStatus {
+    /// `off` (nothing shared), `connecting`, `online` or `error`.
+    state: &'static str,
+    text: String,
+}
+
+/// A tunnel session into a shared phone.
+struct Active {
+    id: u64,
+    share: String,
+    who: String,
+    key: String,
+    since: u64,
+    sent: Arc<AtomicU64>,
+    received: Arc<AtomicU64>,
+    stop: Arc<Notify>,
+}
+
+/// A developer waiting for the owner's Allow / Deny.
+struct Approval {
+    id: u64,
+    share: String,
+    who: String,
+    fingerprint: String,
+    answer: Option<oneshot::Sender<bool>>,
+}
+
+/// The developer's pairing attempt.
+#[derive(Clone, Serialize)]
+struct Pairing {
+    busy: bool,
+    ok: bool,
+    text: String,
+}
+
+/// How a saved remote phone's tunnel is doing.
+#[derive(Clone, Default)]
+struct LinkState {
+    /// `off`, `connecting`, `connected`, `unauthorized` or `error`.
+    state: &'static str,
+    text: String,
+    /// Tunnels open now.
+    active: usize,
+}
 
 #[derive(Default)]
 pub struct Remote {
     config: Mutex<Config>,
     path: Mutex<Option<PathBuf>>,
+    host: OnceLock<Arc<dyn Host>>,
+    /// Wakes the sharer's relay connection when the shares or the relay settings change.
+    wake: Notify,
+    relay: Mutex<RelayStatus>,
+    sessions: Mutex<Vec<Active>>,
+    approvals: Mutex<Vec<Approval>>,
+    next_id: AtomicU64,
+    pairing: Mutex<Option<Pairing>>,
+    links: Mutex<HashMap<String, LinkState>>,
+    link_tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
 }
 
 /// Result of Test connection. `field` names the setting that's probably wrong: `server` or `key`.
@@ -40,15 +147,118 @@ pub struct Dto {
     default_name: String,
     /// Server and key are saved, so sharing and connecting can start.
     configured: bool,
+    relay: RelayStatus,
+    shares: Vec<ShareDto>,
+    approvals: Vec<ApprovalDto>,
+    pairing: Option<Pairing>,
+    saved: Vec<SavedDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareDto {
+    id: String,
+    phone: Phone,
+    code: String,
+    sharing: bool,
+    /// adb sees the phone now.
+    connected: bool,
+    sessions: Vec<SessionDto>,
+    agreed: Vec<AgreedDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionDto {
+    who: String,
+    since: u64,
+    sent: u64,
+    received: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgreedDto {
+    key: String,
+    name: String,
+    fingerprint: String,
+    added: u64,
+    last: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalDto {
+    id: u64,
+    who: String,
+    phone: String,
+    fingerprint: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedDto {
+    share: String,
+    owner: String,
+    phone: Phone,
+    /// What to `adb connect` to.
+    addr: String,
+    connect: bool,
+    state: &'static str,
+    text: String,
+    active: usize,
+}
+
+fn now() -> u64 {
+    crate::history::now()
 }
 
 impl Remote {
     pub fn load(&self, path: &Path) -> String {
         let config = Config::load(path);
-        let line = format!("remote: relay {}", if config.server.is_empty() { "not set" } else { &config.server });
+        let line = format!(
+            "remote: relay {}, {} shared phone(s), {} remote phone(s)",
+            if config.server.is_empty() { "not set" } else { &config.server },
+            config.shares.len(),
+            config.saved.len()
+        );
         *self.config.lock().unwrap() = config;
         *self.path.lock().unwrap() = Some(path.to_path_buf());
         line
+    }
+
+    /// Starts sharing what was shared when adbqr last closed, and reconnects remote phones.
+    pub fn start(self: &Arc<Self>, host: Arc<dyn Host>) {
+        let _ = self.host.set(host);
+        let needs_identity = self.config.lock().unwrap().identity.is_none();
+        if needs_identity {
+            let id = Identity::generate();
+            let keys = IdentityKeys { private: e2e::encode(&id.private), public: e2e::encode(&id.public) };
+            self.config.lock().unwrap().identity = Some(keys);
+            self.save_quietly();
+        }
+        tauri::async_runtime::spawn(share::run(self.clone()));
+        let saved: Vec<String> =
+            self.config.lock().unwrap().saved.iter().filter(|s| s.connect).map(|s| s.share.clone()).collect();
+        for share in saved {
+            connect::start(self, &share);
+        }
+    }
+
+    fn host(&self) -> Option<&Arc<dyn Host>> {
+        self.host.get()
+    }
+
+    fn log(&self, line: String) {
+        if let Some(h) = self.host() {
+            h.log(line);
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(h) = self.host() {
+            h.changed();
+        }
     }
 
     fn save(&self) -> Result<(), String> {
@@ -57,19 +267,134 @@ impl Remote {
         config.save(&path).map_err(|e| format!("Could not save {}: {e}", path.display()))
     }
 
-    pub fn dto(&self) -> Dto {
+    fn save_quietly(&self) {
+        if let Err(e) = self.save() {
+            self.log(format!("remote: {e}"));
+        }
+    }
+
+    fn identity(&self) -> Option<Identity> {
         let c = self.config.lock().unwrap();
+        let keys = c.identity.as_ref()?;
+        Some(Identity { private: e2e::decode(&keys.private)?, public: e2e::decode(&keys.public)? })
+    }
+
+    /// The saved relay address and key, if both are usable.
+    fn relay_target(&self) -> Option<(String, AccessKey)> {
+        let c = self.config.lock().unwrap();
+        let key = AccessKey::parse(&c.key).ok()?;
+        (!c.server.is_empty()).then(|| (c.server.clone(), key))
+    }
+
+    /// The name the other person sees.
+    fn name(&self) -> String {
+        let name = self.config.lock().unwrap().name.trim().to_string();
+        if name.is_empty() {
+            config::computer_name()
+        } else {
+            name
+        }
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn set_relay(&self, state: &'static str, text: impl Into<String>) {
+        *self.relay.lock().unwrap() = RelayStatus { state, text: text.into() };
+        self.changed();
+    }
+
+    pub fn server(&self) -> String {
+        self.config.lock().unwrap().server.clone()
+    }
+
+    /// The remote phone adb knows as `serial` (`127.0.0.1:<port>`), and its owner's name.
+    pub fn local_phone(&self, serial: &str) -> Option<(Phone, String)> {
+        let c = self.config.lock().unwrap();
+        c.saved.iter().find(|s| local_addr(s.port) == serial).map(|s| (s.phone.clone(), s.owner.clone()))
+    }
+
+    pub fn dto(&self) -> Dto {
+        let c = self.config.lock().unwrap().clone();
+        let host = self.host();
+        let sessions = self.sessions.lock().unwrap();
+        let shares = c
+            .shares
+            .iter()
+            .map(|s| ShareDto {
+                id: s.id.clone(),
+                phone: s.phone.clone(),
+                code: s.code.clone(),
+                sharing: s.sharing,
+                connected: host.is_some_and(|h| h.serial_for(&s.phone.serialno).is_some()),
+                sessions: sessions
+                    .iter()
+                    .filter(|a| a.share == s.id)
+                    .map(|a| SessionDto {
+                        who: a.who.clone(),
+                        since: a.since,
+                        sent: a.sent.load(Ordering::Relaxed),
+                        received: a.received.load(Ordering::Relaxed),
+                    })
+                    .collect(),
+                agreed: s
+                    .agreed
+                    .iter()
+                    .map(|a| AgreedDto {
+                        key: a.key.clone(),
+                        name: a.name.clone(),
+                        fingerprint: e2e::decode(&a.key).map(|k| e2e::fingerprint(&k)).unwrap_or_default(),
+                        added: a.added,
+                        last: a.last,
+                    })
+                    .collect(),
+            })
+            .collect();
+        drop(sessions);
+        let approvals = self
+            .approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| ApprovalDto {
+                id: a.id,
+                who: a.who.clone(),
+                phone: c.share(&a.share).map(|s| s.phone.title()).unwrap_or_default(),
+                fingerprint: a.fingerprint.clone(),
+            })
+            .collect();
+        let links = self.links.lock().unwrap();
+        let saved = c
+            .saved
+            .iter()
+            .map(|s| {
+                let link = links.get(&s.share).cloned().unwrap_or_default();
+                SavedDto {
+                    share: s.share.clone(),
+                    owner: s.owner.clone(),
+                    phone: s.phone.clone(),
+                    addr: local_addr(s.port),
+                    connect: s.connect,
+                    state: if s.connect && !link.state.is_empty() { link.state } else if s.connect { "connecting" } else { "off" },
+                    text: link.text,
+                    active: link.active,
+                }
+            })
+            .collect();
+        drop(links);
         Dto {
             server: c.server.clone(),
             key: c.key.clone(),
             name: c.name.clone(),
             default_name: config::computer_name(),
             configured: !c.server.is_empty() && AccessKey::parse(&c.key).is_ok(),
+            relay: self.relay.lock().unwrap().clone(),
+            shares,
+            approvals,
+            pairing: self.pairing.lock().unwrap().clone(),
+            saved,
         }
-    }
-
-    pub fn server(&self) -> String {
-        self.config.lock().unwrap().server.clone()
     }
 
     /// Validates and saves the relay settings.
@@ -82,7 +407,9 @@ impl Remote {
             c.key = key.expose().to_string();
             c.name = name.trim().to_string();
         }
-        self.save()
+        self.save()?;
+        self.wake.notify_one();
+        Ok(())
     }
 
     /// Connects to `server` and runs the key handshake, without saving anything.
@@ -102,6 +429,194 @@ impl Remote {
             Err(e) => TestResult::failed(None, e.to_string()),
         }
     }
+
+    // ---------- sharing ----------
+
+    /// The shares to register with the relay.
+    fn entries(&self) -> Vec<ShareEntry> {
+        let c = self.config.lock().unwrap();
+        c.shares.iter().filter(|s| s.sharing).map(|s| ShareEntry { id: s.id.clone(), code: s.code.clone() }).collect()
+    }
+
+    /// Starts sharing the phone with this serial number, reusing its old share (code, agreed devices) if any.
+    pub fn share_phone(&self, serialno: &str) -> Result<(), String> {
+        if self.relay_target().is_none() {
+            return Err("Set up the relay server first.".into());
+        }
+        let phone = self
+            .host()
+            .and_then(|h| h.phone(serialno))
+            .unwrap_or_else(|| Phone { serialno: serialno.into(), ..Phone::default() });
+        {
+            let mut c = self.config.lock().unwrap();
+            if let Some(s) = c.shares.iter_mut().find(|s| s.phone.serialno == serialno) {
+                s.sharing = true;
+                s.phone = phone;
+            } else {
+                let code = c.new_code();
+                let id = e2e::encode(&adbqr_proto::auth::new_challenge()[..16]);
+                c.shares.push(Share { id, phone, code, sharing: true, ..Share::default() });
+            }
+        }
+        self.log(format!("remote: sharing {serialno}"));
+        self.save()?;
+        self.wake.notify_one();
+        self.changed();
+        Ok(())
+    }
+
+    /// Starts or stops sharing. Stopping ends its sessions and turns `adb tcpip` off again if adbqr turned it on.
+    pub fn set_sharing(&self, id: &str, on: bool) -> Result<(), String> {
+        let (restore, title) = {
+            let mut c = self.config.lock().unwrap();
+            let Some(s) = c.share_mut(id) else { return Err("That phone isn't shared.".into()) };
+            s.sharing = on;
+            let title = s.phone.title();
+            let restore = (!on && s.tcpip_by_us).then(|| s.phone.serialno.clone());
+            if restore.is_some() {
+                s.tcpip_by_us = false;
+            }
+            (restore, title)
+        };
+        if !on {
+            self.stop_sessions(|a| a.share == id);
+            self.answer_all(id, false);
+        }
+        if let (Some(serialno), Some(host)) = (restore, self.host().cloned()) {
+            std::thread::spawn(move || {
+                let (Some(adb), Some(serial)) = (host.adb(), host.serial_for(&serialno)) else { return };
+                match phone::restore_usb(&adb, &serial) {
+                    Ok(()) => host.log(format!("remote: {serialno} is back in USB mode; port 5555 is closed")),
+                    Err(e) => host.log(format!("remote: could not turn adb tcpip off on {serialno}: {e}")),
+                }
+            });
+        }
+        self.log(format!("remote: {} sharing {title}", if on { "resumed" } else { "stopped" }));
+        self.save()?;
+        self.wake.notify_one();
+        self.changed();
+        Ok(())
+    }
+
+    /// Stops sharing and forgets the share: its code and agreed devices.
+    pub fn remove_share(&self, id: &str) -> Result<(), String> {
+        self.set_sharing(id, false)?;
+        self.config.lock().unwrap().shares.retain(|s| s.id != id);
+        self.save()?;
+        self.changed();
+        Ok(())
+    }
+
+    /// Gives the share a new code. Agreed devices keep working; the old code stops working.
+    pub fn revoke_code(&self, id: &str) -> Result<(), String> {
+        {
+            let mut c = self.config.lock().unwrap();
+            let code = c.new_code();
+            let Some(s) = c.share_mut(id) else { return Err("That phone isn't shared.".into()) };
+            s.code = code;
+        }
+        self.save()?;
+        self.wake.notify_one();
+        self.changed();
+        Ok(())
+    }
+
+    /// Removes an agreed device and ends its sessions. It has to ask again with the code.
+    pub fn revoke_device(&self, id: &str, key: &str) -> Result<(), String> {
+        if let Some(s) = self.config.lock().unwrap().share_mut(id) {
+            s.agreed.retain(|a| a.key != key);
+        }
+        self.stop_sessions(|a| a.share == id && a.key == key);
+        self.save()?;
+        self.changed();
+        Ok(())
+    }
+
+    fn stop_sessions(&self, which: impl Fn(&Active) -> bool) {
+        for a in self.sessions.lock().unwrap().iter().filter(|a| which(a)) {
+            a.stop.notify_one();
+        }
+    }
+
+    /// The owner's answer to a developer asking to pair.
+    pub fn approve(&self, id: u64, allow: bool) {
+        let mut approvals = self.approvals.lock().unwrap();
+        if let Some(a) = approvals.iter_mut().find(|a| a.id == id) {
+            if let Some(answer) = a.answer.take() {
+                let _ = answer.send(allow);
+            }
+        }
+        approvals.retain(|a| a.id != id);
+        drop(approvals);
+        self.changed();
+    }
+
+    fn answer_all(&self, share: &str, allow: bool) {
+        let ids: Vec<u64> = self.approvals.lock().unwrap().iter().filter(|a| a.share == share).map(|a| a.id).collect();
+        for id in ids {
+            self.approve(id, allow);
+        }
+    }
+
+    // ---------- connecting ----------
+
+    /// Pairs with the phone shared under `code`, in the background.
+    pub fn pair(self: &Arc<Self>, code: &str) -> Result<(), String> {
+        let code: String = code.chars().filter(char::is_ascii_digit).collect();
+        if code.len() != 6 {
+            return Err("The code has 6 digits.".into());
+        }
+        if self.relay_target().is_none() {
+            return Err("Set up the relay server first.".into());
+        }
+        if self.pairing.lock().unwrap().as_ref().is_some_and(|p| p.busy) {
+            return Err("Already connecting.".into());
+        }
+        *self.pairing.lock().unwrap() = Some(Pairing { busy: true, ok: false, text: "Connecting to the relay...".into() });
+        self.changed();
+        tauri::async_runtime::spawn(connect::pair(self.clone(), code));
+        Ok(())
+    }
+
+    pub fn dismiss_pairing(&self) {
+        let mut p = self.pairing.lock().unwrap();
+        if p.as_ref().is_some_and(|p| !p.busy) {
+            *p = None;
+        }
+        drop(p);
+        self.changed();
+    }
+
+    /// Keeps a saved remote phone connected, or disconnects it.
+    pub fn set_connect(self: &Arc<Self>, share: &str, on: bool) -> Result<(), String> {
+        {
+            let mut c = self.config.lock().unwrap();
+            let Some(s) = c.saved_mut(share) else { return Err("Unknown remote phone.".into()) };
+            s.connect = on;
+        }
+        self.save()?;
+        if on {
+            connect::start(self, share);
+        } else {
+            connect::stop(self, share);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Disconnects and forgets a remote phone. Connecting again needs the code.
+    pub fn forget(self: &Arc<Self>, share: &str) -> Result<(), String> {
+        connect::stop(self, share);
+        self.config.lock().unwrap().saved.retain(|s| s.share != share);
+        self.links.lock().unwrap().remove(share);
+        self.save()?;
+        self.changed();
+        Ok(())
+    }
+}
+
+pub fn local_addr(port: u16) -> String {
+    format!("127.0.0.1:{port}")
 }
 
 fn capitalize(text: &str) -> String {
@@ -120,18 +635,60 @@ mod tests {
     fn set_server_validates_and_normalizes() {
         let remote = Remote::default();
         assert!(remote.set_server("", &"k".repeat(40), "").unwrap_err().contains("address"));
-        assert_eq!(remote.set_server("relay.example.com", "short", "").unwrap_err(), "Access key is 5 characters; it needs at least 32.");
+        assert_eq!(
+            remote.set_server("relay.example.com", "short", "").unwrap_err(),
+            "Access key is 5 characters; it needs at least 32."
+        );
         remote.set_server("relay.example.com", &format!(" {} ", "k".repeat(40)), " Me ").unwrap();
         let dto = remote.dto();
         assert_eq!(dto.server, "wss://relay.example.com");
         assert_eq!(dto.key, "k".repeat(40));
         assert!(dto.configured);
-        assert_eq!(dto.name, "Me");
+        assert_eq!(remote.name(), "Me");
     }
 
     #[tokio::test]
     async fn test_points_at_the_wrong_field() {
         assert_eq!(Remote::test("", "").await.field, Some("server"));
         assert_eq!(Remote::test("wss://x", "short").await.field, Some("key"));
+    }
+
+    #[test]
+    fn sharing_needs_the_relay_and_keeps_the_code() {
+        let remote = Remote::default();
+        assert!(remote.share_phone("R5").unwrap_err().contains("relay"));
+        remote.set_server("relay.example.com", &"k".repeat(40), "").unwrap();
+        remote.share_phone("R5").unwrap();
+        let code = remote.dto().shares[0].code.clone();
+        let id = remote.dto().shares[0].id.clone();
+        assert_eq!(remote.entries().len(), 1);
+
+        remote.set_sharing(&id, false).unwrap();
+        assert!(remote.entries().is_empty());
+        remote.share_phone("R5").unwrap();
+        assert_eq!(remote.dto().shares.len(), 1, "sharing again reuses the share");
+        assert_eq!(remote.dto().shares[0].code, code, "and its code");
+
+        remote.revoke_code(&id).unwrap();
+        assert_ne!(remote.dto().shares[0].code, code);
+        remote.remove_share(&id).unwrap();
+        assert!(remote.dto().shares.is_empty());
+    }
+
+    #[test]
+    fn pairing_codes_must_be_six_digits() {
+        let remote = Arc::new(Remote::default());
+        assert!(remote.pair("12345").unwrap_err().contains("6 digits"));
+    }
+
+    #[test]
+    fn approvals_deliver_the_answer() {
+        let remote = Remote::default();
+        let (tx, mut rx) = oneshot::channel();
+        let approval = Approval { id: 7, share: "s".into(), who: "Dev".into(), fingerprint: String::new(), answer: Some(tx) };
+        remote.approvals.lock().unwrap().push(approval);
+        remote.approve(7, true);
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(remote.approvals.lock().unwrap().is_empty());
     }
 }

@@ -15,7 +15,8 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 async fn start(keys: KeyStore) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let relay = Relay { keys, auth_timeout: Duration::from_millis(300) };
+    let mut relay = Relay::new(keys);
+    relay.auth_timeout = Duration::from_millis(300);
     tokio::spawn(adbqr_relay::serve(listener, relay, std::future::pending()));
     addr
 }

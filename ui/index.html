@@ -34,6 +34,7 @@
   </header>
 
   <div id="banner"></div>
+  <div id="rm-banner"></div>
 
   <main class="grid" id="tab-devices">
     <section class="card pair">
@@ -128,6 +129,19 @@
   </main>
 
   <main class="remote" id="tab-remote" hidden>
+    <section class="card rm-share-card">
+      <div class="card-head">
+        <h2>Share a phone</h2>
+        <span id="rm-share-pill" class="pill"></span>
+      </div>
+      <div class="rm-body" id="rm-share"></div>
+    </section>
+
+    <section class="card rm-connect-card">
+      <div class="card-head"><h2>Connect to a shared phone</h2></div>
+      <div class="rm-body" id="rm-connect"></div>
+    </section>
+
     <section class="card rm-server">
       <div class="card-head">
         <h2>Relay server</h2>
@@ -185,6 +199,7 @@
   </footer>
 
   <dialog id="fw-dialog" class="modal" aria-labelledby="fw-title"></dialog>
+  <dialog id="rm-approve" class="modal" aria-labelledby="rm-approve-title"></dialog>
 
   <script src="app.js"></script>
   <script src="logcat.js"></script>

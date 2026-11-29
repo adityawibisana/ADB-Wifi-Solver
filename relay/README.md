@@ -1,7 +1,12 @@
 # adbqr-relay
 
 WebSocket relay that both adbqr PCs connect out to, so a phone on another network can be debugged without port
-forwarding. See issue #2 for the full plan. So far it does the access-key handshake; sessions come next.
+forwarding. See issue #2 for the plan.
+
+The phone's owner keeps a control connection open with their shared phones registered (an id and a 6-digit code
+each). A developer asks for a phone by code (first time) or id (after that); the relay tells the owner, the owner opens
+a second connection, and the relay joins the two. From then on it forwards binary frames it can't read: the two adbqr
+PCs encrypt end to end (SPAKE2 from the code, then Noise). Nothing is stored; everything lives in memory.
 
 ## Run
 

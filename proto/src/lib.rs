@@ -15,6 +15,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const WS_PATH: &str = "/ws";
 /// How long the relay waits for [`Msg::Auth`] before closing.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the relay waits for the sharer to [`Msg::Accept`] a session.
+pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Largest binary frame in a session. Senders chunk data well below this.
+pub const MAX_FRAME: usize = 1 << 17;
 /// Largest message the relay reads before the client has authenticated.
 pub const MAX_AUTH_MESSAGE: usize = 1024;
 
@@ -41,8 +45,50 @@ pub enum Msg {
     AuthOk,
     Ping,
     Pong,
+
+    /// Sharer → relay, on its control connection: the phones it shares now, replacing the previous list.
+    Register { shares: Vec<ShareEntry> },
+    /// Relay → sharer: the list is active, except shares whose code another sharer already uses.
+    Registered { taken: Vec<String> },
+    /// Developer → relay: connect to the share with this 6-digit code, to pair with it.
+    Pair { code: String },
+    /// Developer → relay: connect to a share paired before, by its id.
+    Open { share: String },
+    /// Relay → sharer, on its control connection: someone wants a session with `share`. The sharer answers by
+    /// opening a new connection and sending [`Msg::Accept`].
+    Incoming { session: String, share: String, kind: SessionKind },
+    /// Sharer → relay, as the first request on a new connection: join this session.
+    Accept { session: String },
+    /// Relay → both ends: the two connections are joined. From here on only binary frames, end-to-end encrypted,
+    /// pass between them, and closing one closes the other.
+    Connected,
     /// Either side: a request was refused. The connection stays open unless a close frame follows.
     Error { code: String, message: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ShareEntry {
+    pub id: String,
+    pub code: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// First contact by code: key exchange and the owner's Allow / Deny.
+    Pair,
+    /// A tunnel to the phone from a developer the owner allowed before.
+    Open,
+}
+
+/// Error codes in [`Msg::Error`].
+pub mod error {
+    /// No share has that code or id: wrong code, or its owner isn't online.
+    pub const NO_SHARE: &str = "no_share";
+    /// The sharer didn't pick up the session in time.
+    pub const NO_ANSWER: &str = "no_answer";
+    /// The request isn't valid here.
+    pub const BAD_REQUEST: &str = "bad_request";
 }
 
 impl Msg {
@@ -64,6 +110,19 @@ mod tests {
         let msg = Msg::Auth { version: 1, proof: "abc".into() };
         assert_eq!(msg.to_json(), r#"{"type":"auth","version":1,"proof":"abc"}"#);
         assert_eq!(Msg::from_json(r#"{"type":"auth_ok"}"#).unwrap(), Msg::AuthOk);
+    }
+
+    #[test]
+    fn session_messages_round_trip() {
+        let msgs = [
+            Msg::Register { shares: vec![ShareEntry { id: "s1".into(), code: "482913".into() }] },
+            Msg::Incoming { session: "x".into(), share: "s1".into(), kind: SessionKind::Pair },
+            Msg::Connected,
+        ];
+        for msg in msgs {
+            assert_eq!(Msg::from_json(&msg.to_json()).unwrap(), msg);
+        }
+        assert_eq!(Msg::Pair { code: "1".into() }.to_json(), r#"{"type":"pair","code":"1"}"#);
     }
 
     #[test]

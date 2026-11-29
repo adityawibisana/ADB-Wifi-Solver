@@ -133,6 +133,7 @@ impl Shared {
         self.log(format!("startup: window created ({} ms)", crate::ms_since_launch()));
         self.load_history();
         self.load_remote();
+        self.remote.start(self.clone());
         spawn_emitter(self.clone());
         spawn_device_poller(self.clone());
         spawn_watcher(self.clone());
@@ -310,6 +311,9 @@ impl Shared {
 
     /// The serial number of a device by its adb serial, if known.
     fn serialno_of(&self, serial: &str) -> Option<String> {
+        if let Some((phone, _)) = self.remote.local_phone(serial) {
+            return Some(phone.serialno);
+        }
         if let Some(i) = serial.strip_suffix(MDNS_SUFFIX) {
             return adb::serial_of_instance(i).map(str::to_string);
         }
@@ -349,6 +353,20 @@ impl Shared {
             if phones.iter().any(|p| p.serialno == serialno) {
                 continue;
             }
+            if let Some((phone, owner)) = self.remote.local_phone(&d.serial) {
+                phones.push(LogcatPhoneDto {
+                    serialno,
+                    name: phone.name,
+                    model: phone.model,
+                    android: phone.android,
+                    via: "remote",
+                    owner: Some(owner),
+                    id: None,
+                    watched: false,
+                    status: None,
+                });
+                continue;
+            }
             let (name, model, android) = if d.is_usb() {
                 let info = usb_info.get(&d.serial).and_then(|(_, i)| i.clone()).unwrap_or_default();
                 (info.name, info.model.or_else(|| d.model.clone()), info.android)
@@ -357,7 +375,7 @@ impl Shared {
                 (k.name, k.model.or_else(|| d.model.clone()), k.android)
             };
             let via = if d.is_usb() { "usb" } else if d.is_wireless() { "wifi" } else { "emulator" };
-            phones.push(LogcatPhoneDto { serialno, name, model, android, via, id: None, watched: false, status: None });
+            phones.push(LogcatPhoneDto { serialno, name, model, android, via, owner: None, id: None, watched: false, status: None });
         }
         for s in self.logcat.streams() {
             match phones.iter_mut().find(|p| p.serialno == s.serialno) {
@@ -374,6 +392,7 @@ impl Shared {
                         model: k.model,
                         android: k.android,
                         via: "",
+                        owner: None,
                         id: Some(s.id),
                         watched: true,
                         status: Some(s.status),
@@ -401,6 +420,9 @@ impl Shared {
 
     /// Records where the phones connected over Wi-Fi are, to find them again later.
     fn observe(&self, adb: &Adb, devices: &[Device], services: &[MdnsService]) {
+        // Remote phones come through a local tunnel; their address means nothing on this network.
+        let devices: Vec<Device> = devices.iter().filter(|d| self.remote.local_phone(&d.serial).is_none()).cloned().collect();
+        let devices = devices.as_slice();
         if !devices.iter().any(|d| d.is_wireless() && d.state == "device") {
             return;
         }
@@ -643,7 +665,9 @@ impl Shared {
         let switched = self.switched.lock().unwrap().clone();
         let usb_info = self.usb_info.lock().unwrap().clone();
         let list = self.devices.lock().unwrap();
-        let (wireless, other): (Vec<&Device>, Vec<&Device>) = list.devices.iter().partition(|d| d.is_wireless());
+        // Remote phones are shown on the Remote tab.
+        let local: Vec<&Device> = list.devices.iter().filter(|d| self.remote.local_phone(&d.serial).is_none()).collect();
+        let (wireless, other): (Vec<&Device>, Vec<&Device>) = local.into_iter().partition(|d| d.is_wireless());
         let (usb, other): (Vec<&Device>, Vec<&Device>) = other.into_iter().partition(|d| d.is_usb());
         let online_wireless: Vec<&str> =
             wireless.iter().filter(|d| d.state == "device").map(|d| d.serial.as_str()).collect();
@@ -787,8 +811,10 @@ struct LogcatPhoneDto {
     name: Option<String>,
     model: Option<String>,
     android: Option<String>,
-    /// `usb`, `wifi` or `emulator`; empty when not connected.
+    /// `usb`, `wifi`, `emulator` or `remote`; empty when not connected.
     via: &'static str,
+    /// Whose phone it is, for remote phones.
+    owner: Option<String>,
     /// Its stream's id, which its lines carry, once it was ticked.
     id: Option<u16>,
     watched: bool,
@@ -1139,6 +1165,102 @@ pub fn remote_save(shared: S, server: String, key: String, name: String) -> Resu
 #[tauri::command]
 pub async fn remote_test(server: String, key: String) -> Result<remote::TestResult, String> {
     Ok(Remote::test(&server, &key).await)
+}
+
+impl remote::Host for Shared {
+    fn adb(&self) -> Option<Adb> {
+        Shared::adb(self)
+    }
+
+    fn serial_for(&self, serialno: &str) -> Option<String> {
+        Shared::serial_for(self, serialno)
+    }
+
+    fn device_state(&self, serial: &str) -> Option<String> {
+        let list = self.devices.lock().unwrap();
+        list.devices.iter().find(|d| d.serial == serial).map(|d| d.state.clone())
+    }
+
+    fn phone(&self, serialno: &str) -> Option<remote::Phone> {
+        let serial = Shared::serial_for(self, serialno)?;
+        let usb = self.usb_info.lock().unwrap().get(&serial).and_then(|(_, i)| i.clone());
+        let (name, model, android) = match usb {
+            Some(i) => (i.name, i.model, i.android),
+            None => {
+                let k = self.history.lock().unwrap().get(serialno).cloned().unwrap_or_default();
+                (k.name, k.model, k.android)
+            }
+        };
+        let model = model.or_else(|| {
+            let list = self.devices.lock().unwrap();
+            list.devices.iter().find(|d| d.serial == serial).and_then(|d| d.model.clone())
+        });
+        Some(remote::Phone { serialno: serialno.to_string(), name, model, android })
+    }
+
+    fn log(&self, line: String) {
+        Shared::log(self, line)
+    }
+
+    fn changed(&self) {
+        Shared::changed(self)
+    }
+}
+
+/// Starts sharing a connected phone, by serial number.
+#[tauri::command]
+pub fn remote_share(shared: S, serialno: String) -> Result<(), String> {
+    shared.remote.share_phone(&serialno)
+}
+
+/// Stops or resumes sharing a phone.
+#[tauri::command]
+pub fn remote_set_sharing(shared: S, id: String, on: bool) -> Result<(), String> {
+    shared.remote.set_sharing(&id, on)
+}
+
+/// Stops sharing a phone and forgets its code and agreed devices.
+#[tauri::command]
+pub fn remote_remove_share(shared: S, id: String) -> Result<(), String> {
+    shared.remote.remove_share(&id)
+}
+
+#[tauri::command]
+pub fn remote_revoke_code(shared: S, id: String) -> Result<(), String> {
+    shared.remote.revoke_code(&id)
+}
+
+#[tauri::command]
+pub fn remote_revoke_device(shared: S, id: String, key: String) -> Result<(), String> {
+    shared.remote.revoke_device(&id, &key)
+}
+
+/// The owner's Allow / Deny for a developer asking to pair.
+#[tauri::command]
+pub fn remote_approve(shared: S, id: u64, allow: bool) {
+    shared.remote.approve(id, allow);
+}
+
+/// Pairs with a remote phone by its 6-digit code.
+#[tauri::command]
+pub fn remote_pair(shared: S, code: String) -> Result<(), String> {
+    shared.remote.pair(&code)
+}
+
+#[tauri::command]
+pub fn remote_dismiss_pairing(shared: S) {
+    shared.remote.dismiss_pairing();
+}
+
+/// Connects or disconnects a remote phone paired before.
+#[tauri::command]
+pub fn remote_set_connect(shared: S, share: String, on: bool) -> Result<(), String> {
+    shared.remote.set_connect(&share, on)
+}
+
+#[tauri::command]
+pub fn remote_forget(shared: S, share: String) -> Result<(), String> {
+    shared.remote.forget(&share)
 }
 
 /// Sends `changed` to the window when something changed, at most every [`EMIT_INTERVAL`].

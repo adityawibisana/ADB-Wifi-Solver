@@ -98,14 +98,50 @@ pub async fn connect(server: &str, key: &AccessKey) -> Result<Ws, Error> {
     }
 }
 
+/// Why joining a session failed.
+#[derive(Debug)]
+pub enum JoinError {
+    Relay(Error),
+    /// The relay answered with an error: `code` is one of [`adbqr_proto::error`].
+    Refused { code: String, message: String },
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            JoinError::Relay(e) => e.fmt(f),
+            JoinError::Refused { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+/// Connects, sends `request` ([`Msg::Pair`], [`Msg::Open`] or [`Msg::Accept`]) and waits until the relay joins the
+/// session. The relay gives the sharer [`adbqr_proto::ACCEPT_TIMEOUT`] to pick up, so this waits a bit longer.
+pub async fn join(server: &str, key: &AccessKey, request: &Msg) -> Result<Ws, JoinError> {
+    let mut ws = connect(server, key).await.map_err(JoinError::Relay)?;
+    send(&mut ws, request).await.map_err(JoinError::Relay)?;
+    let wait = adbqr_proto::ACCEPT_TIMEOUT + Duration::from_secs(5);
+    match recv_within(&mut ws, wait).await {
+        Ok(Some(Msg::Connected)) => Ok(ws),
+        Ok(Some(Msg::Error { code, message })) => Err(JoinError::Refused { code, message }),
+        Ok(other) => Err(JoinError::Relay(Error::Other(format!("Unexpected reply from the relay: {other:?}")))),
+        Err(e) => Err(JoinError::Relay(e)),
+    }
+}
+
 pub async fn send(ws: &mut Ws, msg: &Msg) -> Result<(), Error> {
     ws.send(Message::Text(msg.to_json().into())).await.map_err(|e| Error::Other(format!("Lost the relay: {e}")))
 }
 
 /// The next control message, `None` if the relay closed normally. A 4001 close is [`Error::Key`].
 pub async fn recv(ws: &mut Ws) -> Result<Option<Msg>, Error> {
+    recv_within(ws, REPLY_TIMEOUT).await
+}
+
+/// [`recv`] with its own time limit.
+pub async fn recv_within(ws: &mut Ws, timeout: Duration) -> Result<Option<Msg>, Error> {
     loop {
-        let next = tokio::time::timeout(REPLY_TIMEOUT, ws.next()).await;
+        let next = tokio::time::timeout(timeout, ws.next()).await;
         let message = match next {
             Err(_) => return Err(Error::Other("The relay stopped answering.".into())),
             Ok(None) => return Ok(None),

@@ -1,21 +1,30 @@
-//! adbqr-relay: a WebSocket server both adbqr PCs connect out to. For now it only checks the access key;
-//! sessions and the tunnel come next.
+//! adbqr-relay: a WebSocket server both adbqr PCs connect out to.
+//!
+//! Every connection first proves the access key. Then a sharer keeps a control connection open and registers its
+//! shares (id + 6-digit code). A developer asks for a share by code ([`Msg::Pair`]) or id ([`Msg::Open`]); the
+//! relay tells the sharer ([`Msg::Incoming`]), the sharer opens a second connection and [`Msg::Accept`]s, and the
+//! relay joins the two. After that it only forwards binary frames, which are end-to-end encrypted.
 
 use adbqr_proto::auth::{self, AccessKey};
-use adbqr_proto::{Msg, CLOSE_AUTH_FAILED, CLOSE_AUTH_TIMEOUT, CLOSE_PROTOCOL, MAX_AUTH_MESSAGE, PROTOCOL_VERSION};
+use adbqr_proto::{error, Msg, SessionKind, ShareEntry, ACCEPT_TIMEOUT, CLOSE_AUTH_FAILED, CLOSE_AUTH_TIMEOUT};
+use adbqr_proto::{CLOSE_PROTOCOL, MAX_AUTH_MESSAGE, PROTOCOL_VERSION};
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
@@ -120,15 +129,70 @@ pub async fn watch_config(path: PathBuf, keys: KeyStore, interval: Duration) {
     }
 }
 
+/// A share a sharer's control connection registered.
+struct Registration {
+    code: String,
+    /// The control connection's number, so its shares go when it does.
+    conn: u64,
+    /// Pushes messages to that connection.
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+/// Who is online and which sessions wait for their sharer.
+#[derive(Default)]
+struct Hub {
+    shares: HashMap<String, Registration>,
+    /// Session id -> where to hand the sharer's connection once it accepts.
+    pending: HashMap<String, oneshot::Sender<WebSocket>>,
+}
+
+impl Hub {
+    /// Replaces what connection `conn` shares. Returns the ids whose code another connection already uses.
+    fn register(&mut self, conn: u64, tx: &mpsc::UnboundedSender<Msg>, shares: Vec<ShareEntry>) -> Vec<String> {
+        self.shares.retain(|_, r| r.conn != conn);
+        let mut taken = Vec::new();
+        for entry in shares {
+            let clash = self.shares.iter().any(|(id, r)| r.code == entry.code && *id != entry.id);
+            if clash || entry.code.is_empty() {
+                taken.push(entry.id);
+                continue;
+            }
+            // The same share from another connection is that sharer reconnecting; the newest one wins.
+            self.shares.insert(entry.id, Registration { code: entry.code, conn, tx: tx.clone() });
+        }
+        taken
+    }
+
+    fn unregister(&mut self, conn: u64) {
+        self.shares.retain(|_, r| r.conn != conn);
+    }
+
+    fn find(&self, by_code: Option<&str>, by_id: Option<&str>) -> Option<(String, mpsc::UnboundedSender<Msg>)> {
+        self.shares
+            .iter()
+            .find(|(id, r)| by_code == Some(r.code.as_str()) || by_id == Some(id.as_str()))
+            .map(|(id, r)| (id.clone(), r.tx.clone()))
+    }
+}
+
 #[derive(Clone)]
 pub struct Relay {
     pub keys: KeyStore,
     pub auth_timeout: Duration,
+    pub accept_timeout: Duration,
+    hub: Arc<Mutex<Hub>>,
+    next_conn: Arc<AtomicU64>,
 }
 
 impl Relay {
     pub fn new(keys: KeyStore) -> Relay {
-        Relay { keys, auth_timeout: adbqr_proto::AUTH_TIMEOUT }
+        Relay {
+            keys,
+            auth_timeout: adbqr_proto::AUTH_TIMEOUT,
+            accept_timeout: ACCEPT_TIMEOUT,
+            hub: Arc::default(),
+            next_conn: Arc::default(),
+        }
     }
 }
 
@@ -209,22 +273,173 @@ async fn connection(mut ws: WebSocket, peer: String, relay: Relay) {
         return;
     }
 
-    while let Some(Ok(message)) = ws.recv().await {
-        let reply = match message {
-            Message::Text(text) => match Msg::from_json(text.as_str()) {
-                Ok(Msg::Ping) => Msg::Pong,
-                _ => Msg::Error { code: "unsupported".into(), message: "not supported by this relay yet".into() },
+    let conn = relay.next_conn.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let next = requests(&mut ws, &peer, &relay, conn, &tx, &mut rx).await;
+    relay.hub.lock().unwrap().unregister(conn);
+    match next {
+        Next::Done => info!(peer, "disconnected"),
+        Next::Join(other, share) => {
+            info!(peer, share = short(&share), "session started");
+            let (up, down) = splice(ws, *other).await;
+            info!(peer, share = short(&share), "session ended: {up} bytes to the sharer, {down} back");
+        }
+        // The developer's task joins the two; if it gave up meanwhile, this connection just closes.
+        Next::Hand(to) => {
+            let _ = to.send(ws);
+        }
+    }
+}
+
+/// What a connection turns into once it's past control messages.
+enum Next {
+    Done,
+    /// A developer whose sharer accepted: join with this connection.
+    Join(Box<WebSocket>, String),
+    /// A sharer's session connection: hand it to the developer waiting for it.
+    Hand(oneshot::Sender<WebSocket>),
+}
+
+/// Answers control messages after auth until the connection closes or becomes part of a session.
+async fn requests(
+    ws: &mut WebSocket,
+    peer: &str,
+    relay: &Relay,
+    conn: u64,
+    tx: &mpsc::UnboundedSender<Msg>,
+    rx: &mut mpsc::UnboundedReceiver<Msg>,
+) -> Next {
+    loop {
+        let message = tokio::select! {
+            // Sessions for a sharer's control connection.
+            Some(pushed) = rx.recv() => {
+                if !send(ws, &pushed).await {
+                    return Next::Done;
+                }
+                continue;
+            }
+            message = ws.recv() => match message {
+                Some(Ok(message)) => message,
+                _ => return Next::Done,
             },
-            Message::Binary(_) => Msg::Error { code: "unsupported".into(), message: "no session".into() },
-            Message::Close(_) => break,
+        };
+        let text = match message {
+            Message::Text(text) => text,
+            Message::Close(_) => return Next::Done,
+            Message::Binary(_) => {
+                send(ws, &bad_request("binary data before a session")).await;
+                continue;
+            }
             // WebSocket pings are answered by axum.
             Message::Ping(_) | Message::Pong(_) => continue,
         };
-        if !send(&mut ws, &reply).await {
-            break;
+        let reply = match Msg::from_json(text.as_str()) {
+            Ok(Msg::Ping) => Msg::Pong,
+            Ok(Msg::Register { shares }) => {
+                let count = shares.len();
+                let taken = relay.hub.lock().unwrap().register(conn, tx, shares);
+                info!(peer, "sharing {} phone(s)", count - taken.len());
+                Msg::Registered { taken }
+            }
+            Ok(Msg::Pair { code }) => return wait_for_sharer(ws, peer, relay, Some(&code), None).await,
+            Ok(Msg::Open { share }) => return wait_for_sharer(ws, peer, relay, None, Some(&share)).await,
+            Ok(Msg::Accept { session }) => {
+                let waiting = relay.hub.lock().unwrap().pending.remove(&session);
+                let Some(to) = waiting else {
+                    let message = "That session is gone.".to_string();
+                    send(ws, &Msg::Error { code: error::NO_ANSWER.into(), message }).await;
+                    return Next::Done;
+                };
+                return Next::Hand(to);
+            }
+            _ => bad_request("not a request"),
+        };
+        if !send(ws, &reply).await {
+            return Next::Done;
         }
     }
-    info!(peer, "disconnected");
+}
+
+/// Tells the sharer of the share with this code or id about a new session and waits for it to accept.
+async fn wait_for_sharer(ws: &mut WebSocket, peer: &str, relay: &Relay, code: Option<&str>, id: Option<&str>) -> Next {
+    let found = relay.hub.lock().unwrap().find(code, id);
+    let Some((share, sharer)) = found else {
+        let (what, message) = match code {
+            Some(_) => ("code", "No phone is shared with that code."),
+            None => ("id", "The phone's owner isn't online."),
+        };
+        info!(peer, "no share with that {what}");
+        send(ws, &Msg::Error { code: error::NO_SHARE.into(), message: message.into() }).await;
+        return Next::Done;
+    };
+    let session = auth::encode(&auth::new_challenge()[..16]);
+    let (to, from) = oneshot::channel();
+    relay.hub.lock().unwrap().pending.insert(session.clone(), to);
+    let kind = if code.is_some() { SessionKind::Pair } else { SessionKind::Open };
+    let _ = sharer.send(Msg::Incoming { session: session.clone(), share: share.clone(), kind });
+    let accepted = tokio::time::timeout(relay.accept_timeout, from).await;
+    relay.hub.lock().unwrap().pending.remove(&session);
+    match accepted {
+        Ok(Ok(mut other)) => {
+            let joined = send(&mut other, &Msg::Connected).await && send(ws, &Msg::Connected).await;
+            if joined {
+                Next::Join(Box::new(other), share)
+            } else {
+                Next::Done
+            }
+        }
+        _ => {
+            info!(peer, share = short(&share), "the sharer didn't answer");
+            let message = "The phone's owner didn't answer.".to_string();
+            send(ws, &Msg::Error { code: error::NO_ANSWER.into(), message }).await;
+            Next::Done
+        }
+    }
+}
+
+fn bad_request(message: &str) -> Msg {
+    Msg::Error { code: error::BAD_REQUEST.into(), message: message.into() }
+}
+
+/// The first characters of an id, enough to follow it through the log.
+fn short(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+/// Forwards binary frames both ways until either side closes, then closes the other. Returns the bytes sent each
+/// way: developer to sharer, and back.
+async fn splice(dev: WebSocket, sharer: WebSocket) -> (u64, u64) {
+    let (mut dev_tx, mut dev_rx) = dev.split();
+    let (mut sharer_tx, mut sharer_rx) = sharer.split();
+    let mut up = 0u64;
+    let mut down = 0u64;
+    loop {
+        tokio::select! {
+            message = dev_rx.next() => match message {
+                Some(Ok(Message::Binary(data))) => {
+                    up += data.len() as u64;
+                    if sharer_tx.send(Message::Binary(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            message = sharer_rx.next() => match message {
+                Some(Ok(Message::Binary(data))) => {
+                    down += data.len() as u64;
+                    if dev_tx.send(Message::Binary(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    let _ = dev_tx.send(Message::Close(None)).await;
+    let _ = sharer_tx.send(Message::Close(None)).await;
+    (up, down)
 }
 
 #[cfg(test)]
