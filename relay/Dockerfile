@@ -1,6 +1,6 @@
-# Build from the repo root, since the relay needs ../proto:
+# Published as adityawibisana/adbqr-relay on Docker Hub. To build it, from the repo root (it needs ../proto):
 #   docker build -f relay/Dockerfile -t adbqr-relay .
-#   docker run -p 8080:8080 -p 8080:8080/udp -v $PWD/relay.toml:/etc/adbqr-relay/relay.toml:ro adbqr-relay
+#   docker run -p 8080:8080 -p 8080:8080/udp -e ADBQR_RELAY_KEYS=ak_... adbqr-relay
 
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src

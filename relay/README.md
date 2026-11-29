@@ -18,12 +18,16 @@ cargo run --release -- --config relay.toml
 
 Or with environment variables only: `ADBQR_RELAY_KEYS=ak_… ADBQR_RELAY_LISTEN=0.0.0.0:8080 adbqr-relay`.
 
-Docker (from the repo root):
+Docker, from [Docker Hub](https://hub.docker.com/r/adityawibisana/adbqr-relay):
 
 ```sh
-docker build -f relay/Dockerfile -t adbqr-relay .
-docker run -d -p 8080:8080 -p 8080:8080/udp -v $PWD/relay.toml:/etc/adbqr-relay/relay.toml:ro adbqr-relay
+docker run --rm adityawibisana/adbqr-relay gen-key   # prints ak_…
+docker run -d --name adbqr-relay --restart unless-stopped   -p 8080:8080 -p 8080:8080/udp -e ADBQR_RELAY_KEYS=ak_…   adityawibisana/adbqr-relay
 ```
+
+To rotate keys without a restart, mount a config instead of passing the key:
+`-v $PWD/relay.toml:/etc/adbqr-relay/relay.toml:ro`. To build the image yourself, from the repo root:
+`docker build -f relay/Dockerfile -t adbqr-relay .`
 
 Put TLS in front, for example with Caddy:
 
