@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.0 - 2026-11-29
+
+- Add a Logcat tab that streams several phones into one filtered view (31d3ad1)
+
 ## v0.5.0 - 2026-11-25
 
 - Show phones by the name they're sold as, with model and Android version (408eb91)
