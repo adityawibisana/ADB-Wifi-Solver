@@ -62,6 +62,7 @@ fn main() {
             app::remote_share,
             app::remote_set_sharing,
             app::remote_remove_share,
+            app::remote_set_direct,
             app::remote_revoke_code,
             app::remote_revoke_device,
             app::remote_approve,

@@ -55,6 +55,9 @@ pub struct Share {
     /// Registered with the relay. Off after Stop sharing.
     pub sharing: bool,
     pub agreed: Vec<Agreed>,
+    /// Reach the phone through `adb tcpip` and its own adbd, which asks to allow each new PC. Off: adbqr stands in
+    /// for adbd and passes streams to the owner's adb server, so nothing changes on the phone.
+    pub direct: bool,
     /// adbqr turned on `adb tcpip`, so it turns it off when sharing stops.
     pub tcpip_by_us: bool,
 }

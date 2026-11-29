@@ -1225,6 +1225,12 @@ pub fn remote_remove_share(shared: S, id: String) -> Result<(), String> {
     shared.remote.remove_share(&id)
 }
 
+/// Shares a phone through `adb tcpip` (on) or the bridge (off).
+#[tauri::command]
+pub fn remote_set_direct(shared: S, id: String, on: bool) -> Result<(), String> {
+    shared.remote.set_direct(&id, on)
+}
+
 #[tauri::command]
 pub fn remote_revoke_code(shared: S, id: String) -> Result<(), String> {
     shared.remote.revoke_code(&id)

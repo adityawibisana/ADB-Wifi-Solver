@@ -1027,3 +1027,4 @@ select {
 .rm-status .ok { color: var(--accent-text); }
 .rm-status .warn { color: var(--warn); }
 .rm-status .bad { color: var(--danger); }
+.rm-direct { padding: 0; align-self: flex-start; }

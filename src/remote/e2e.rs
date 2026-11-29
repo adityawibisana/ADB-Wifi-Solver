@@ -18,8 +18,7 @@ use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 const PAIR_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
@@ -239,11 +238,15 @@ pub async fn tunnel_as_sharer<L: Link>(link: &mut L, me: &Identity, allowed: imp
     Channel::new(noise)
 }
 
-/// Moves bytes between `tcp` and the encrypted link until either side closes. Counts bytes in `sent` (TCP to
+/// Moves bytes between `tcp` (adb's connection, or the phone's) and the encrypted link until either side closes. Counts bytes in `sent` (TCP to
 /// link) and `received` (link to TCP).
-pub async fn pump<L: Link>(link: L, channel: Channel, tcp: TcpStream, sent: Arc<AtomicU64>, received: Arc<AtomicU64>) {
+pub async fn pump<L, S>(link: L, channel: Channel, tcp: S, sent: Arc<AtomicU64>, received: Arc<AtomicU64>)
+where
+    L: Link,
+    S: AsyncRead + AsyncWrite + Send,
+{
     let (mut link_tx, mut link_rx) = link.split();
-    let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+    let (mut tcp_rx, mut tcp_tx) = tokio::io::split(tcp);
     let channel = &channel;
     let up = async {
         let mut buf = vec![0u8; CHUNK];
@@ -295,7 +298,7 @@ pub async fn pump<L: Link>(link: L, channel: Channel, tcp: TcpStream, sent: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     /// Two WebSocket ends joined over localhost, as the relay would join them.
     async fn link_pair() -> (impl Link, impl Link) {
