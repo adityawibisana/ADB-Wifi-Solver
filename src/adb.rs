@@ -2,7 +2,7 @@ use std::env;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -341,6 +341,23 @@ impl Adb {
             log(format!("  ({} ms)", start.elapsed().as_millis()));
         }
         Ok(Output { success: status.success(), text })
+    }
+
+    /// Starts a command that keeps running, like `logcat`, with stdout and
+    /// stderr piped. The caller reads them and waits for or kills the child.
+    pub fn spawn(&self, args: &[&str]) -> Result<Child, String> {
+        if let Some(log) = &self.log {
+            log(format!("> adb {}", args.join(" ")));
+        }
+        let mut command = Command::new(&self.path);
+        hide_console(&mut command);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not start {}: {e}", self.path.display()))
     }
 
     pub fn note(&self, line: String) {

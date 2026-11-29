@@ -6,6 +6,7 @@ use crate::adb::{self, Adb, Device, Logger, MdnsService, PhoneInfo};
 use crate::finder::{self, Target};
 use crate::firewall;
 use crate::history::{self, Known, Observation, Store};
+use crate::logcat::{self, Logcat};
 use crate::net::{self, Network};
 use crate::pairing::{Help, Session, MAX_ATTEMPTS};
 use crate::qr;
@@ -90,6 +91,7 @@ pub struct Shared {
     network: Mutex<Option<Network>>,
     /// Serial number -> when to try reconnecting it automatically next, and the wait after that.
     retry: Mutex<HashMap<String, (Instant, Duration)>>,
+    logcat: Arc<Logcat>,
 }
 
 impl Shared {
@@ -119,6 +121,7 @@ impl Shared {
             finding: Mutex::default(),
             network: Mutex::default(),
             retry: Mutex::default(),
+            logcat: Logcat::new(),
         })
     }
 
@@ -129,6 +132,13 @@ impl Shared {
         spawn_emitter(self.clone());
         spawn_device_poller(self.clone());
         spawn_watcher(self.clone());
+        let me = Arc::downgrade(self);
+        let resolve: logcat::Resolve = Arc::new(move |serialno: &str| {
+            let me = me.upgrade()?;
+            Some((me.adb()?, me.serial_for(serialno)?))
+        });
+        let me = Arc::downgrade(self);
+        self.logcat.start(resolve, Arc::new(move || me.upgrade().into_iter().for_each(|s| s.changed())));
         let _ = self.set_adb(None);
         self.log(format!("startup: adb located ({} ms)", crate::ms_since_launch()));
         // Show a QR code right away; most of the time that's why the app was opened.
@@ -301,6 +311,67 @@ impl Shared {
             return self.history.lock().unwrap().by_addr(serial).map(|k| k.serialno.clone());
         }
         Some(serial.to_string()) // USB serials are the serial number
+    }
+
+    /// The adb serial of the connected phone with this serial number, USB
+    /// first, since a cable is steadier than Wi-Fi.
+    fn serial_for(&self, serialno: &str) -> Option<String> {
+        let devices = self.devices.lock().unwrap().devices.clone();
+        let (usb, other): (Vec<&Device>, Vec<&Device>) =
+            devices.iter().filter(|d| d.state == "device").partition(|d| d.is_usb());
+        usb.into_iter()
+            .chain(other)
+            .find(|d| self.serialno_of(&d.serial).as_deref() == Some(serialno))
+            .map(|d| d.serial.clone())
+    }
+
+    /// Phones that can be streamed in the Logcat tab: every connected one, each
+    /// once (USB first), and phones being streamed that aren't connected now.
+    fn logcat_phones(&self, list: &DeviceList, usb_info: &HashMap<String, (Instant, Option<PhoneInfo>)>) -> Vec<LogcatPhoneDto> {
+        let mut phones: Vec<LogcatPhoneDto> = Vec::new();
+        let online: Vec<&Device> = list.devices.iter().filter(|d| d.state == "device").collect();
+        let usb = online.iter().filter(|d| d.is_usb());
+        let wifi = online.iter().filter(|d| d.is_wireless());
+        let emulators = online.iter().filter(|d| !d.is_usb() && !d.is_wireless());
+        for d in usb.chain(wifi).chain(emulators) {
+            let Some(serialno) = self.serialno_of(&d.serial) else { continue };
+            if phones.iter().any(|p| p.serialno == serialno) {
+                continue;
+            }
+            let (name, model, android) = if d.is_usb() {
+                let info = usb_info.get(&d.serial).and_then(|(_, i)| i.clone()).unwrap_or_default();
+                (info.name, info.model.or_else(|| d.model.clone()), info.android)
+            } else {
+                let k = self.history.lock().unwrap().get(&serialno).cloned().unwrap_or_default();
+                (k.name, k.model.or_else(|| d.model.clone()), k.android)
+            };
+            let via = if d.is_usb() { "usb" } else if d.is_wireless() { "wifi" } else { "emulator" };
+            phones.push(LogcatPhoneDto { serialno, name, model, android, via, id: None, watched: false, status: None });
+        }
+        for s in self.logcat.streams() {
+            match phones.iter_mut().find(|p| p.serialno == s.serialno) {
+                Some(p) => {
+                    p.id = Some(s.id);
+                    p.watched = s.watched;
+                    p.status = Some(s.status);
+                }
+                None if s.watched => {
+                    let k = self.history.lock().unwrap().get(&s.serialno).cloned().unwrap_or_default();
+                    phones.push(LogcatPhoneDto {
+                        serialno: s.serialno,
+                        name: k.name,
+                        model: k.model,
+                        android: k.android,
+                        via: "",
+                        id: Some(s.id),
+                        watched: true,
+                        status: Some(s.status),
+                    });
+                }
+                None => {}
+            }
+        }
+        phones
     }
 
     /// Serial numbers of phones adb is connected to, or sees over mDNS.
@@ -634,6 +705,7 @@ impl Shared {
             notice: self.restart_notice.lock().unwrap().as_ref().map(notice_dto),
         };
         let present = (list.loaded && list.error.is_none()).then(|| self.present(&list));
+        let logcat = self.logcat_phones(&list, &usb_info);
         drop(list);
 
         let network = self.network.lock().unwrap().as_ref().map(|n| n.id.clone());
@@ -670,6 +742,7 @@ impl Shared {
             devices,
             server,
             log_total: self.log.lock().unwrap().total,
+            logcat,
         }
     }
 }
@@ -690,6 +763,23 @@ pub struct Snapshot {
     devices: DevicesDto,
     server: ServerDto,
     log_total: u64,
+    /// Phones for the Logcat tab.
+    logcat: Vec<LogcatPhoneDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogcatPhoneDto {
+    serialno: String,
+    name: Option<String>,
+    model: Option<String>,
+    android: Option<String>,
+    /// `usb`, `wifi` or `emulator`; empty when not connected.
+    via: &'static str,
+    /// Its stream's id, which its lines carry, once it was ticked.
+    id: Option<u16>,
+    watched: bool,
+    status: Option<logcat::Status>,
 }
 
 #[derive(Serialize)]
@@ -965,6 +1055,60 @@ pub async fn fix_firewall(shared: S<'_>) -> Result<String, String> {
         Err(e) => s.log(format!("firewall: {e}")),
     }
     result
+}
+
+/// Starts or stops streaming logcat from a phone, by serial number.
+#[tauri::command]
+pub fn logcat_watch(shared: S, serialno: String, on: bool) {
+    if on {
+        shared.logcat.watch(&serialno);
+    } else {
+        shared.logcat.unwatch(&serialno);
+    }
+}
+
+/// Logcat lines after the first `from` ever received, and the phones'
+/// process lists if they changed since `procs_version`.
+#[tauri::command]
+pub fn get_logcat(shared: S, from: u64, procs_version: u64) -> logcat::Chunk {
+    shared.logcat.read(from, procs_version)
+}
+
+/// Writes logcat text to a file in the Downloads folder and returns its path.
+#[tauri::command]
+pub fn save_logcat(shared: S, name: String, text: String) -> Result<String, String> {
+    let ok = !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if name.is_empty() || !ok {
+        return Err(format!("Not a file name: {name}"));
+    }
+    let paths = shared.handle.path();
+    let dir = paths
+        .download_dir()
+        .or_else(|_| paths.home_dir())
+        .map_err(|e| format!("Could not find the Downloads folder: {e}"))?;
+    let path = dir.join(name);
+    std::fs::write(&path, text).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// Shows a file in Explorer, Finder or the file manager.
+#[tauri::command]
+pub fn reveal_file(path: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    let mut command = if cfg!(windows) {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(format!("/select,{}", path.display()));
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(&path);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(&path));
+        c
+    };
+    command.spawn().map(|_| ()).map_err(|e| format!("Could not open the folder: {e}"))
 }
 
 /// Sends `changed` to the window when something changed, at most every [`EMIT_INTERVAL`].
