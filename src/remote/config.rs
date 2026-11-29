@@ -13,6 +13,8 @@ pub struct Config {
     pub key: String,
     /// What the other person sees: "<name> wants to debug Pixel 8". Empty means this PC's name.
     pub name: String,
+    /// Don't try direct connections; everything goes through the relay.
+    pub relay_only: bool,
     /// This install's X25519 key pair, base64url. Made on first start.
     pub identity: Option<IdentityKeys>,
     /// Phones this PC shares.

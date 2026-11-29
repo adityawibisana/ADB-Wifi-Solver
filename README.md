@@ -117,6 +117,8 @@ By default nothing changes on the phone: adbqr answers the other PC's adb itself
 
 **Connecting to a shared phone** (the developer). Enter the code under **Connect to a shared phone**. Once the owner allows it, the phone is listed under **Remote phones** and adb has it as `127.0.0.1:<port>`, the same port every time: run any adb command with `-s 127.0.0.1:<port>`, use it from Android Studio, or tick it in the Logcat tab, where it's marked *Remote* with its owner's name. **Control screen** opens its screen in [scrcpy](https://github.com/Genymobile/scrcpy) if that's installed. adbqr keeps it connected, also after the network or the relay drops, until you click **Disconnect**.
 
+**Direct connections.** With **Connect directly when possible** on (in **Relay server**, on both PCs), each new connection first tries to reach the other PC directly over UDP, so data skips the relay: faster, and no relay bandwidth. That works on the same network and behind most home routers; when it doesn't, within a few seconds, the connection stays on the relay (and adbqr doesn't try again for 10 minutes). Remote phones and the banner say which way each connection goes. For PCs on different networks, the relay's UDP port must be reachable (see [`relay/README.md`](relay/README.md)).
+
 **Security.** The two adbqr PCs encrypt everything end to end; the relay only passes along data it can't read. The code is turned into a key with SPAKE2, so it can't be guessed from recorded traffic, and a wrong code fails. After pairing, each PC knows the other's key, and the owner's adbqr only answers PCs it allowed. Every request, allow, deny, connection (with how much data moved) and revoke is written to `remote-audit.log` next to `remote.json`.
 
 ### Other controls
@@ -179,7 +181,7 @@ Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs),
 
 The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page reads new lines a few times a second and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
 
-Remote debugging is in [`src/remote/`](src/remote): the relay client and settings, the end-to-end encryption ([`e2e.rs`](src/remote/e2e.rs): SPAKE2, then Noise `XXpsk3` to pair and `IK` for tunnels), the owner's side ([`share.rs`](src/remote/share.rs)), the developer's side ([`connect.rs`](src/remote/connect.rs)) and the adbd stand-in that carries adb's device protocol to the owner's adb server ([`bridge.rs`](src/remote/bridge.rs)). The relay is its own crate in [`relay/`](relay), and what both sides share is in [`proto/`](proto).
+Remote debugging is in [`src/remote/`](src/remote): the relay client and settings, the end-to-end encryption ([`e2e.rs`](src/remote/e2e.rs): SPAKE2, then Noise `XXpsk3` to pair and `IK` for tunnels), the owner's side ([`share.rs`](src/remote/share.rs)), the developer's side ([`connect.rs`](src/remote/connect.rs)), the direct path over QUIC with UDP hole punching ([`direct.rs`](src/remote/direct.rs)) and the adbd stand-in that carries adb's device protocol to the owner's adb server ([`bridge.rs`](src/remote/bridge.rs)). The relay is its own crate in [`relay/`](relay), and what both sides share is in [`proto/`](proto).
 
 The window is built with [Tauri](https://tauri.app). The Rust side ([`src/`](src)) runs adb and does the pairing; the page in [`ui/`](ui) fetches the app's state from it and redraws whenever it changes.
 

@@ -1231,6 +1231,12 @@ pub fn remote_remove_share(shared: S, id: String) -> Result<(), String> {
     shared.remote.remove_share(&id)
 }
 
+/// Allows or stops direct connections between the PCs (off: everything through the relay).
+#[tauri::command]
+pub fn remote_set_direct_connections(shared: S, on: bool) -> Result<(), String> {
+    shared.remote.set_direct_connections(on)
+}
+
 /// Shares a phone through `adb tcpip` (on) or the bridge (off).
 #[tauri::command]
 pub fn remote_set_direct(shared: S, id: String, on: bool) -> Result<(), String> {

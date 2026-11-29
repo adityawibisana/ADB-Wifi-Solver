@@ -19,6 +19,12 @@ pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest binary frame in a session. Senders chunk data well below this.
 pub const MAX_FRAME: usize = 1 << 17;
+
+/// The relay's UDP address helper, for direct connections: a datagram of [`REFLECT_LEN`] bytes starting with this
+/// gets back this followed by the sender's `ip:port` as the relay sees it. Requests are padded to the full length
+/// so an answer is never bigger than its question.
+pub const REFLECT_MAGIC: &[u8] = b"adbqr-reflect1";
+pub const REFLECT_LEN: usize = 64;
 /// Largest message the relay reads before the client has authenticated.
 pub const MAX_AUTH_MESSAGE: usize = 1024;
 
@@ -38,6 +44,9 @@ pub enum Msg {
         /// Reserved for per-user keys; the relay leaves it out while there's one shared key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_id_hint: Option<String>,
+        /// UDP port of the relay's address helper (see [`REFLECT_MAGIC`]), on the same host, if it runs one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_port: Option<u16>,
     },
     /// Client → relay. `proof` is base64url of [`auth::AccessKey::proof`].
     Auth { version: u32, proof: String },
@@ -127,7 +136,7 @@ mod tests {
 
     #[test]
     fn challenge_hint_is_optional() {
-        let msg = Msg::Challenge { version: 1, challenge: "c".into(), key_id_hint: None };
+        let msg = Msg::Challenge { version: 1, challenge: "c".into(), key_id_hint: None, udp_port: None };
         assert_eq!(msg.to_json(), r#"{"type":"challenge","version":1,"challenge":"c"}"#);
         assert_eq!(Msg::from_json(&msg.to_json()).unwrap(), msg);
     }

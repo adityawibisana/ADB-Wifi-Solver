@@ -22,6 +22,12 @@ futures-util = "0.3.34"
 snow = "0.10.0"
 spake2 = "0.4.0"
 base64 = "0.23.1"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+bytes = "1.12.2"
+sha2 = "0.11.2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

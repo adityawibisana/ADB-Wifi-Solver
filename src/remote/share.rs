@@ -5,10 +5,10 @@
 //! - tunnel: check the developer is agreed, get the phone ready (`adb tcpip`, `adb forward`) and pipe bytes.
 
 use super::config::{Agreed, Phone};
-use super::{bridge, client, e2e, now, Active, Approval, Remote};
+use super::{bridge, client, direct, e2e, now, Active, Approval, Remote};
 use adbqr_proto::auth::AccessKey;
 use adbqr_proto::{Msg, SessionKind};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -264,7 +264,14 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
         return Ok(());
     }
     let who = remote.agreed_name(share, &dev_key);
-    let session = Session { remote: remote.clone(), share: share.to_string(), who, dev_key, title: phone.title() };
+    let session = Session {
+        remote: remote.clone(),
+        server: server.to_string(),
+        share: share.to_string(),
+        who,
+        dev_key,
+        title: phone.title(),
+    };
     let direct = remote.config.lock().unwrap().share(share).is_some_and(|s| s.direct);
     let host = remote.host().cloned().ok_or("adbqr isn't ready yet.")?;
 
@@ -297,6 +304,7 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
 /// A tunnel session that got past the handshake.
 struct Session {
     remote: Arc<Remote>,
+    server: String,
     share: String,
     who: String,
     dev_key: String,
@@ -316,8 +324,12 @@ impl Session {
         L: e2e::Link,
         S: AsyncRead + AsyncWrite + Send,
     {
-        let Session { remote, share, who, dev_key, title } = self;
+        let Session { remote, server, share, who, dev_key, title } = self;
         channel.send_json(&mut ws, &Ready { error: None, not_allowed: false }).await.map_err(|e| format!("tunnel: {e}"))?;
+        let enabled = !remote.config.lock().unwrap().relay_only;
+        let relay_udp = if enabled { client::relay_udp(&server).await } else { None };
+        let direct_link = direct::owner_path(&mut ws, &channel, relay_udp, enabled).await.map_err(|e| format!("tunnel: {e}"))?;
+        let direct = direct_link.is_some();
         let id = remote.next_id();
         let (sent, received, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
         remote.sessions.lock().unwrap().push(Active {
@@ -329,21 +341,19 @@ impl Session {
             sent: sent.clone(),
             received: received.clone(),
             stop: stop.clone(),
+            direct,
         });
-        remote.audit(format!("{who} connected to {title}"));
+        remote.audit(format!("{who} connected to {title} ({})", if direct { "direct" } else { "through the relay" }));
         remote.touch_agreed(&share, &dev_key);
         remote.changed();
 
-        let pump = e2e::pump(ws, channel, phone, sent.clone(), received.clone());
-        tokio::pin!(pump);
-        // Redraw the session banner's byte counts once a second.
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            tokio::select! {
-                _ = &mut pump => break,
-                _ = stop.notified() => break,
-                _ = tick.tick() => remote.changed(),
+        match direct_link {
+            Some(quic) => {
+                // Nothing more goes through the relay.
+                let _ = ws.close().await;
+                drive(&remote, &stop, e2e::pump(quic, channel, phone, sent.clone(), received.clone())).await;
             }
+            None => drive(&remote, &stop, e2e::pump(ws, channel, phone, sent.clone(), received.clone())).await,
         }
         remote.sessions.lock().unwrap().retain(|a| a.id != id);
         remote.touch_agreed(&share, &dev_key);
@@ -354,6 +364,19 @@ impl Session {
         ));
         remote.changed();
         Ok(())
+    }
+}
+
+/// Runs a session's pump until it ends or the owner stops it, redrawing the banner's byte counts once a second.
+async fn drive(remote: &Remote, stop: &Notify, pump: impl std::future::Future<Output = ()>) {
+    tokio::pin!(pump);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = &mut pump => break,
+            _ = stop.notified() => break,
+            _ = tick.tick() => remote.changed(),
+        }
     }
 }
 
