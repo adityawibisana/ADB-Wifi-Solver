@@ -168,6 +168,7 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 - **Find can't find a paired phone.** Check that Wireless debugging is on and the phone is on the same Wi-Fi as the PC. Guest networks and some office networks stop devices from reaching each other, and then nothing on the PC can reach the phone.
 - **A disconnected phone comes back.** For phones listed by mDNS name, Disconnect turns off Wireless debugging; if it's turned back on, adb reconnects. Check the adb log for what happened.
 - **"The adb server isn't responding."** The adb server stopped answering, so every adb command hangs, including those from Android Studio. Click **Restart adb server**: it runs `adb kill-server`, force-kills the server process if that doesn't work, and starts a new one. Other adb tools reconnect on their own.
+- **Remote connections always go through the relay.** Direct connections need **Connect directly when possible** on both PCs and the relay's UDP port reachable. On Windows, the first direct connection may make Windows ask whether adbqr can use the network; if that was cancelled, direct connections from other networks are blocked (allow adbqr in *Allow an app through firewall*). Each connection still works through the relay.
 - **Something else.** Open **Show adb log** to see every adb command and what it printed.
 
 ## How it works
