@@ -1,0 +1,41 @@
+# adbqr-relay
+
+WebSocket relay that both adbqr PCs connect out to, so a phone on another network can be debugged without port
+forwarding. See issue #2 for the full plan. So far it does the access-key handshake; sessions come next.
+
+## Run
+
+```sh
+cargo run --release -- gen-key              # prints ak_…
+cp relay.example.toml relay.toml            # paste the key into `keys`
+cargo run --release -- --config relay.toml
+```
+
+Or with environment variables only: `ADBQR_RELAY_KEYS=ak_… ADBQR_RELAY_LISTEN=0.0.0.0:8080 adbqr-relay`.
+
+Docker (from the repo root):
+
+```sh
+docker build -f relay/Dockerfile -t adbqr-relay .
+docker run -d -p 8080:8080 -v $PWD/relay.toml:/etc/adbqr-relay/relay.toml:ro adbqr-relay
+```
+
+Put TLS in front, for example with Caddy:
+
+```
+relay.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Clients then use `wss://relay.example.com`. Health check: `GET /healthz`.
+
+## Access keys
+
+- The key never goes over the wire. The relay sends a random 32-byte challenge, the client answers with
+  `HMAC-SHA256(key, challenge ‖ "adbqr-relay-v1")`, and the relay checks it against every active key.
+- Nothing but that answer is accepted until it's checked. Wrong key: close code 4001. No answer within 5 s: 4002.
+  Anything else first: 4003.
+- Keys are never logged.
+- Rotate by editing `keys` in `relay.toml`. The file is checked every 5 seconds; an invalid edit is logged and the
+  old keys stay active.

@@ -1,0 +1,12 @@
+# adbqr-relay config. Copy to relay.toml.
+
+# Address to listen on. Put a TLS reverse proxy (Caddy, nginx) in front so clients use wss://.
+listen = "0.0.0.0:8080"
+
+# Access keys. Any of them lets a client use the relay. Make one with `adbqr-relay gen-key`.
+# Any string of 32+ characters works too.
+# To rotate: add the new key, update your adbqr installs, then remove the old one.
+# Changes here are picked up within 5 seconds; no restart needed.
+keys = [
+    "ak_PASTE_GEN_KEY_OUTPUT",  # too short on purpose, so the relay won't start with it
+]
