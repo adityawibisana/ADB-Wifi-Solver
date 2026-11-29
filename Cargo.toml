@@ -29,3 +29,9 @@ custom-protocol = ["tauri/custom-protocol"]
 lto = true
 strip = true
 codegen-units = 1
+
+# proto/ is shared with the relay. relay/ is its own workspace with its own Cargo.lock, so server-only
+# dependency changes don't touch adbqr's lock file (the nightly release watches it).
+[workspace]
+members = ["proto"]
+exclude = ["relay"]
