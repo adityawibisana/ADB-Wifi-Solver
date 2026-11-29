@@ -8,6 +8,7 @@
 //! so the remote phone is an ordinary adb device. Each TCP connection adb opens becomes an end-to-end encrypted
 //! tunnel through the relay to the phone's adbd. See [`connect`].
 
+mod bridge;
 mod client;
 mod config;
 mod connect;
@@ -49,6 +50,15 @@ pub trait Host: Send + Sync + 'static {
         let serial = self.serial_for(serialno).ok_or("The phone isn't connected to the owner's PC.")?;
         let (port, enabled) = phone::prepare(&adb, &serial)?;
         Ok((serial, port, enabled))
+    }
+
+    /// For sharing without `adb tcpip`: the phone's adb serial and what to tell the developer's adb about it.
+    /// Blocks.
+    fn prepare_bridge(&self, serialno: &str) -> Result<(String, bridge::Banner), String> {
+        let adb = self.adb().ok_or("adb wasn't found on the owner's PC.")?;
+        let serial = self.serial_for(serialno).ok_or("The phone isn't connected to the owner's PC.")?;
+        let banner = bridge::banner_for(&adb, &serial)?;
+        Ok((serial, banner))
     }
 
     /// Undoes [`Host::prepare_phone`]'s port forward. Blocks.
@@ -161,6 +171,8 @@ struct ShareDto {
     phone: Phone,
     code: String,
     sharing: bool,
+    /// Uses `adb tcpip` instead of the bridge.
+    direct: bool,
     /// adb sees the phone now.
     connected: bool,
     sessions: Vec<SessionDto>,
@@ -193,6 +205,8 @@ struct ApprovalDto {
     who: String,
     phone: String,
     fingerprint: String,
+    /// The phone will also ask to allow the developer's PC (`adb tcpip` mode).
+    direct: bool,
 }
 
 #[derive(Serialize)]
@@ -333,6 +347,7 @@ impl Remote {
                 phone: s.phone.clone(),
                 code: s.code.clone(),
                 sharing: s.sharing,
+                direct: s.direct,
                 connected: host.is_some_and(|h| h.serial_for(&s.phone.serialno).is_some()),
                 sessions: sessions
                     .iter()
@@ -368,6 +383,7 @@ impl Remote {
                 who: a.who.clone(),
                 phone: c.share(&a.share).map(|s| s.phone.title()).unwrap_or_default(),
                 fingerprint: a.fingerprint.clone(),
+                direct: c.share(&a.share).is_some_and(|s| s.direct),
             })
             .collect();
         let links = self.links.lock().unwrap();
@@ -488,14 +504,8 @@ impl Remote {
             self.stop_sessions(|a| a.share == id);
             self.answer_all(id, false);
         }
-        if let (Some(serialno), Some(host)) = (restore, self.host().cloned()) {
-            std::thread::spawn(move || {
-                let (Some(adb), Some(serial)) = (host.adb(), host.serial_for(&serialno)) else { return };
-                match phone::restore_usb(&adb, &serial) {
-                    Ok(()) => host.log(format!("remote: {serialno} is back in USB mode; port 5555 is closed")),
-                    Err(e) => host.log(format!("remote: could not turn adb tcpip off on {serialno}: {e}")),
-                }
-            });
+        if let Some(serialno) = restore {
+            self.restore_usb(serialno);
         }
         self.log(format!("remote: {} sharing {title}", if on { "resumed" } else { "stopped" }));
         self.save()?;
@@ -511,6 +521,39 @@ impl Remote {
         self.save()?;
         self.changed();
         Ok(())
+    }
+
+    /// Uses `adb tcpip` and the phone's own adbd (the phone asks to allow each new PC) instead of the bridge.
+    pub fn set_direct(&self, id: &str, on: bool) -> Result<(), String> {
+        let restore = {
+            let mut c = self.config.lock().unwrap();
+            let Some(s) = c.share_mut(id) else { return Err("That phone isn't shared.".into()) };
+            s.direct = on;
+            let restore = (!on && s.tcpip_by_us).then(|| s.phone.serialno.clone());
+            if restore.is_some() {
+                s.tcpip_by_us = false;
+            }
+            restore
+        };
+        // Sessions already running keep going their way; new ones use the new way.
+        if let Some(serialno) = restore {
+            self.restore_usb(serialno);
+        }
+        self.save()?;
+        self.changed();
+        Ok(())
+    }
+
+    /// Turns `adb tcpip` off again, in the background.
+    fn restore_usb(&self, serialno: String) {
+        let Some(host) = self.host().cloned() else { return };
+        std::thread::spawn(move || {
+            let (Some(adb), Some(serial)) = (host.adb(), host.serial_for(&serialno)) else { return };
+            match phone::restore_usb(&adb, &serial) {
+                Ok(()) => host.log(format!("remote: {serialno} is back in USB mode; port 5555 is closed")),
+                Err(e) => host.log(format!("remote: could not turn adb tcpip off on {serialno}: {e}")),
+            }
+        });
     }
 
     /// Gives the share a new code. Agreed devices keep working; the old code stops working.

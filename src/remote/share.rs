@@ -5,14 +5,15 @@
 //! - tunnel: check the developer is agreed, get the phone ready (`adb tcpip`, `adb forward`) and pipe bytes.
 
 use super::config::{Agreed, Phone};
-use super::{client, e2e, now, Active, Approval, Remote};
+use super::{bridge, client, e2e, now, Active, Approval, Remote};
 use adbqr_proto::auth::AccessKey;
 use adbqr_proto::{Msg, SessionKind};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Notify};
 use tokio_tungstenite::tungstenite::Message;
@@ -239,70 +240,97 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
     };
     let dev_key = e2e::encode(channel.remote_key());
     let who = remote.agreed_name(share, &dev_key);
+    let session = Session { remote: remote.clone(), share: share.to_string(), who, dev_key, title: phone.title() };
+    let direct = remote.config.lock().unwrap().share(share).is_some_and(|s| s.direct);
+    let host = remote.host().cloned().ok_or("adbqr isn't ready yet.")?;
 
-    let (serial, port) = match ready_phone(remote, share, &phone).await {
-        Ok(ready) => ready,
-        Err(e) => {
-            let _ = channel.send_json(&mut ws, &Ready { error: Some(e.clone()) }).await;
-            return Err(format!("{who} couldn't reach {}: {e}", phone.title()));
-        }
-    };
-    let cleanup = |remote: &Arc<Remote>| {
-        let (host, serial) = (remote.host().cloned(), serial.clone());
-        tokio::task::spawn_blocking(move || {
-            if let Some(host) = host {
-                host.release_phone(&serial, port);
-            }
-        });
-    };
-    let tcp = match TcpStream::connect(("127.0.0.1", port)).await {
-        Ok(tcp) => tcp,
-        Err(e) => {
-            let _ = channel.send_json(&mut ws, &Ready { error: Some(format!("adb forward didn't work: {e}")) }).await;
-            cleanup(remote);
-            return Err(format!("tunnel: adb forward to {} failed: {e}", phone.title()));
-        }
-    };
-    channel.send_json(&mut ws, &Ready { error: None }).await.map_err(|e| format!("tunnel: {e}"))?;
-
-    let id = remote.next_id();
-    let (sent, received, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
-    remote.sessions.lock().unwrap().push(Active {
-        id,
-        share: share.to_string(),
-        who: who.clone(),
-        key: dev_key.clone(),
-        since: now(),
-        sent: sent.clone(),
-        received: received.clone(),
-        stop: stop.clone(),
-    });
-    remote.log(format!("remote: {who} connected to {}", phone.title()));
-    remote.touch_agreed(share, &dev_key);
-    remote.changed();
-
-    let pump = e2e::pump(ws, channel, tcp, sent.clone(), received.clone());
-    tokio::pin!(pump);
-    // Redraw the session banner's byte counts once a second.
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    loop {
-        tokio::select! {
-            _ = &mut pump => break,
-            _ = stop.notified() => break,
-            _ = tick.tick() => remote.changed(),
-        }
+    if direct {
+        // The phone's own adbd, through `adb tcpip` and `adb forward`.
+        let (serial, port) = match ready_phone(remote, share, &phone).await {
+            Ok(ready) => ready,
+            Err(e) => return session.refuse(ws, channel, e).await,
+        };
+        let result = match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(tcp) => session.run(ws, channel, tcp).await,
+            Err(e) => session.refuse(ws, channel, format!("adb forward didn't work: {e}")).await,
+        };
+        tokio::task::spawn_blocking(move || host.release_phone(&serial, port));
+        result
+    } else {
+        // adbqr stands in for adbd and passes each stream to this PC's adb server.
+        let serialno = phone.serialno.clone();
+        let ready = tokio::task::spawn_blocking(move || host.prepare_bridge(&serialno)).await.map_err(|e| e.to_string())?;
+        let (serial, banner) = match ready {
+            Ok(ready) => ready,
+            Err(e) => return session.refuse(ws, channel, e).await,
+        };
+        let (near, far) = tokio::io::duplex(1 << 20);
+        tokio::spawn(bridge::serve(far, bridge::adb_server(), serial, banner));
+        session.run(ws, channel, near).await
     }
-    remote.sessions.lock().unwrap().retain(|a| a.id != id);
-    remote.touch_agreed(share, &dev_key);
-    cleanup(remote);
-    remote.log(format!(
-        "remote: {who} disconnected from {} ({} sent to the phone, {} back)",
-        phone.title(),
-        bytes(received.load(std::sync::atomic::Ordering::Relaxed)),
-        bytes(sent.load(std::sync::atomic::Ordering::Relaxed)),
-    ));
-    remote.changed();
-    Ok(())
+}
+
+/// A tunnel session that got past the handshake.
+struct Session {
+    remote: Arc<Remote>,
+    share: String,
+    who: String,
+    dev_key: String,
+    title: String,
+}
+
+impl Session {
+    /// Tells the developer why the phone can't be reached and ends the session.
+    async fn refuse<L: e2e::Link>(&self, mut ws: L, channel: e2e::Channel, why: String) -> Result<(), String> {
+        let _ = channel.send_json(&mut ws, &Ready { error: Some(why.clone()) }).await;
+        Err(format!("{} couldn't reach {}: {why}", self.who, self.title))
+    }
+
+    /// Carries the session to `phone` until either side ends it, or the owner stops it.
+    async fn run<L, S>(self, mut ws: L, channel: e2e::Channel, phone: S) -> Result<(), String>
+    where
+        L: e2e::Link,
+        S: AsyncRead + AsyncWrite + Send,
+    {
+        let Session { remote, share, who, dev_key, title } = self;
+        channel.send_json(&mut ws, &Ready { error: None }).await.map_err(|e| format!("tunnel: {e}"))?;
+        let id = remote.next_id();
+        let (sent, received, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
+        remote.sessions.lock().unwrap().push(Active {
+            id,
+            share: share.clone(),
+            who: who.clone(),
+            key: dev_key.clone(),
+            since: now(),
+            sent: sent.clone(),
+            received: received.clone(),
+            stop: stop.clone(),
+        });
+        remote.log(format!("remote: {who} connected to {title}"));
+        remote.touch_agreed(&share, &dev_key);
+        remote.changed();
+
+        let pump = e2e::pump(ws, channel, phone, sent.clone(), received.clone());
+        tokio::pin!(pump);
+        // Redraw the session banner's byte counts once a second.
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = &mut pump => break,
+                _ = stop.notified() => break,
+                _ = tick.tick() => remote.changed(),
+            }
+        }
+        remote.sessions.lock().unwrap().retain(|a| a.id != id);
+        remote.touch_agreed(&share, &dev_key);
+        remote.log(format!(
+            "remote: {who} disconnected from {title} ({} sent to the phone, {} back)",
+            bytes(received.load(Ordering::Relaxed)),
+            bytes(sent.load(Ordering::Relaxed)),
+        ));
+        remote.changed();
+        Ok(())
+    }
 }
 
 /// Finds the shared phone in adb's list and makes its adbd reachable on a local port.

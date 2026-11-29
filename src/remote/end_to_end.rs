@@ -145,6 +145,8 @@ async fn end_to_end() {
     wait_for("the owner to be online", || owner.relay.lock().unwrap().state == "online").await;
     let share = owner.dto().shares[0].id.clone();
     let code = owner.dto().shares[0].code.clone();
+    // The fake phone is an echo server, not something the bridge could talk to.
+    owner.set_direct(&share, true).unwrap();
 
     // A wrong code finds nothing.
     let stranger = remote(&server, &key, "Stranger", 0);
@@ -199,9 +201,10 @@ async fn end_to_end() {
     assert!(!ok && text.contains("No phone is shared"), "{text}");
 }
 
-/// The real thing on a phone plugged into this PC: one adbqr shares it, another connects through the relay, and
-/// `adb shell` runs over the tunnel. Turns on `adb tcpip` for the test and back off at the end.
-/// `ADBQR_TEST_PHONE=<serial> cargo test -- --ignored real_phone`
+/// The real thing on a phone plugged into this PC: one adbqr shares it, another connects through the relay, and adb
+/// runs over the tunnel: shell, push and pull, logcat, scrcpy, and a relay restart. Once through the bridge, once
+/// through `adb tcpip` (turned back off at the end).
+/// `ADBQR_TEST_PHONE=<serial> cargo test -- --ignored --test-threads=1 real_phone`
 mod real {
     use super::*;
     use crate::adb;
@@ -243,8 +246,20 @@ mod real {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a phone on USB and the relay binary; see the docs above"]
-    async fn real_phone() {
+    async fn real_phone_bridge() {
+        real_phone(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a phone on USB and the relay binary; see the docs above"]
+    async fn real_phone_tcpip() {
+        real_phone(true).await;
+    }
+
+    async fn real_phone(direct: bool) {
         let serial = std::env::var("ADBQR_TEST_PHONE").expect("set ADBQR_TEST_PHONE to the phone's USB serial");
+        let adb = Adb::new(adb::locate(None).unwrap(), None);
+        let tcp_port_before = adb.shell(&serial, "getprop service.adb.tcp.port").unwrap_or_default();
         let key = AccessKey::generate();
         let (_relay, server) = start_relay(&key).await;
         let owner = real(&server, &key, "Owner PC");
@@ -252,6 +267,7 @@ mod real {
         wait_for("the owner to be online", || owner.relay.lock().unwrap().state == "online").await;
         let share = owner.dto().shares[0].id.clone();
         let code = owner.dto().shares[0].code.clone();
+        owner.set_direct(&share, direct).unwrap();
 
         let dev = real(&server, &key, "Dev PC");
         let (ok, text) = pair(&owner, &dev, &code, Some(true)).await;
@@ -260,7 +276,6 @@ mod real {
         eprintln!("remote phone is {addr}");
 
         // adbqr runs `adb connect` on its own; wait until adb has the phone through the tunnel.
-        let adb = Adb::new(adb::locate(None).unwrap(), None);
         let start = Instant::now();
         loop {
             let state = adb.quiet().devices().unwrap().into_iter().find(|d| d.serial == addr).map(|d| d.state);
@@ -274,6 +289,25 @@ mod real {
         eprintln!("{out}");
         assert!(out.starts_with("through-the-relay"));
         assert!(owner.dto().shares[0].sessions.iter().any(|s| s.who == "Dev PC"));
+
+        // Files both ways (adb's sync protocol) and a log dump.
+        let dir = std::env::temp_dir().join(format!("adbqr-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (up, down) = (dir.join("up.bin"), dir.join("down.bin"));
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(&up, &data).unwrap();
+        let on_phone = "/data/local/tmp/adbqr-remote-test.bin";
+        let t = Instant::now();
+        let push = adb.run(&["-s", &addr, "push", up.to_str().unwrap(), on_phone], Duration::from_secs(120)).unwrap();
+        assert!(push.success, "{}", push.text);
+        let pull = adb.run(&["-s", &addr, "pull", on_phone, down.to_str().unwrap()], Duration::from_secs(120)).unwrap();
+        assert!(pull.success, "{}", pull.text);
+        eprintln!("3 MB up and back in {:?}", t.elapsed());
+        assert!(std::fs::read(&down).unwrap() == data, "the file came back different");
+        let _ = adb.shell(&addr, &format!("rm {on_phone}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logcat = adb.run(&["-s", &addr, "logcat", "-d", "-t", "20"], Duration::from_secs(30)).unwrap();
+        assert!(logcat.success && logcat.text.lines().count() >= 5, "{}", logcat.text);
 
         // The screen, through the tunnel.
         let opened = crate::scrcpy::open(adb.path(), &addr, "adbqr test (remote)", true);
@@ -301,7 +335,10 @@ mod real {
         dev.set_connect(&dev.dto().saved[0].share, false).unwrap();
         owner.set_sharing(&share, false).unwrap();
         tokio::time::sleep(Duration::from_secs(4)).await;
-        let port = adb.shell(&serial, "getprop service.adb.tcp.port").unwrap_or_default();
-        eprintln!("tcp port after stop: {port:?}");
+        let tcp_port = adb.shell(&serial, "getprop service.adb.tcp.port").unwrap_or_default();
+        eprintln!("tcp port before: {tcp_port_before:?}, after stop: {tcp_port:?}");
+        if !direct {
+            assert_eq!(tcp_port, tcp_port_before, "the bridge doesn't touch the phone");
+        }
     }
 }

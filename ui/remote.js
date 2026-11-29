@@ -213,10 +213,25 @@ function rmShareItem(s) {
       </div>` : `<div class="actions"><button class="btn small primary" data-rm="resume-share" data-id="${esc(s.id)}">Share again</button>
         <span class="sub">Same code and allowed PCs as before.</span></div>`}
     ${sessions}
+    <label class="field check rm-direct" title="${esc(rmDirectTip)}">
+      <input type="checkbox" data-rm-change="direct" data-id="${esc(s.id)}" ${s.direct ? "checked" : ""}>
+      Use adb tcpip; the phone also confirms each new PC</label>
     <div class="section-label">Allowed PCs</div>
     ${agreed}
   </div>`;
 }
+
+const rmDirectTip =
+  "Off (recommended): adbqr answers the other PC's adb itself and passes everything to this PC's adb, so nothing " +
+  "changes on the phone and it works over USB, Wi-Fi or Wireless debugging. " +
+  "On: adbqr turns on adb tcpip and connects them to the phone's own adbd. The phone then asks to allow their PC " +
+  "too, but port 5555 is open on the phone's network while sharing, and Wireless debugging connections can't be used.";
+
+document.addEventListener("change", (e) => {
+  if (e.target.dataset.rmChange === "direct") {
+    rmRun("share", "remote_set_direct", { id: e.target.dataset.id, on: e.target.checked });
+  }
+});
 
 // ---------- connect to a shared phone ----------
 
@@ -300,8 +315,9 @@ function rmRenderApproval() {
       <p class="headline">${esc(a.who)} wants to debug ${esc(a.phone)}</p>
       <p class="sub">They entered this phone's code. If you allow it, they can run any adb command on the phone, like
         installing apps and reading its logs, and can reconnect later without asking until you revoke them.</p>
-      <p class="sub">Their key fingerprint: <code>${esc(a.fingerprint)}</code>. The phone may also ask you to allow USB
-        debugging from their PC.</p>
+      <p class="sub">Their key fingerprint: <code>${esc(a.fingerprint)}</code>.${a.direct
+        ? " The phone will also ask you to allow USB debugging from their PC."
+        : ""}</p>
       ${state.remote.approvals.length > 1 ? `<p class="sub">${state.remote.approvals.length - 1} more waiting.</p>` : ""}
     </div>
     <div class="modal-foot">
