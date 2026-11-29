@@ -30,6 +30,9 @@ const TUNNEL_PROLOGUE: &[u8] = b"adbqr-tunnel-v1";
 const CHUNK: usize = 16 * 1024;
 const TAG: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// WebSocket pings on an idle tunnel, so proxies in front of the relay (nginx closes idle ones after 60 s by
+/// default) and NAT routers don't drop a quiet adb connection.
+const KEEPALIVE: Duration = Duration::from_secs(20);
 
 /// A WebSocket to the relay, in either direction (client or, in tests, server).
 pub trait Link: Stream<Item = Result<Message, tungstenite::Error>> + Sink<Message, Error = tungstenite::Error> + Unpin + Send {}
@@ -244,10 +247,20 @@ pub async fn pump<L: Link>(link: L, channel: Channel, tcp: TcpStream, sent: Arc<
     let channel = &channel;
     let up = async {
         let mut buf = vec![0u8; CHUNK];
+        let mut keepalive = tokio::time::interval(KEEPALIVE);
+        keepalive.tick().await;
         loop {
-            let n = match tcp_rx.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            let n = tokio::select! {
+                read = tcp_rx.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                },
+                _ = keepalive.tick() => {
+                    if link_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
             };
             let Ok(sealed) = channel.seal(&buf[..n]) else { break };
             if link_tx.send(Message::Binary(sealed.into())).await.is_err() {

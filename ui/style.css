@@ -1023,7 +1023,7 @@ select {
 .banner.live { background: var(--accent-soft); color: var(--accent-text); }
 .banner.live b { color: var(--text); }
 .rm-code-row .spacer { flex: 1; }
-.rm-status { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rm-status { color: var(--muted); font-size: 12px; }
 .rm-status .ok { color: var(--accent-text); }
 .rm-status .warn { color: var(--warn); }
 .rm-status .bad { color: var(--danger); }

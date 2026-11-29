@@ -263,6 +263,9 @@ function rmRenderConnect() {
 function rmSavedItem(x) {
   const st = rmSavedStatus(x);
   const title = deviceTitle(x.phone, x.phone.serialno);
+  const screen = x.state === "connected"
+    ? `<button class="btn small" data-rm="screen" data-share="${esc(x.share)}" title="Opens the phone's screen in scrcpy, where you can also use it with the mouse and keyboard">${icons.screen} Control screen</button>`
+    : "";
   const actions = x.connect
     ? `<button class="btn small" data-rm="disconnect" data-share="${esc(x.share)}">Disconnect</button>`
     : `<button class="btn small primary" data-rm="connect" data-share="${esc(x.share)}">Connect</button>`;
@@ -278,6 +281,7 @@ function rmSavedItem(x) {
     </div>
     ${x.connect && st.note ? `<div class="callout ${st.noteCls}">${icons.alert}<span>${esc(st.note)}</span></div>` : ""}
     ${x.connect ? `<div class="sub">adb sees it as <code>${esc(x.addr)}</code>; Logcat lists it too.</div>${codeBox(`adb -s ${x.addr} shell`)}` : ""}
+    ${screen ? `<div class="actions">${screen}</div>` : ""}
   </div>`;
 }
 
@@ -409,6 +413,10 @@ document.addEventListener("click", async (e) => {
     case "connect":
     case "disconnect":
       rmRun("connect", "remote_set_connect", { share, on: el.dataset.rm === "connect" });
+      break;
+    case "screen":
+      el.disabled = true;
+      await rmRun("connect", "remote_control_screen", { share });
       break;
     case "forget":
       if (confirm("Forget this remote phone? Connecting again needs its code and the owner's Allow.")) rmRun("connect", "remote_forget", { share });

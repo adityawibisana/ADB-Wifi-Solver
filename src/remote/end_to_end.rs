@@ -62,6 +62,10 @@ fn relay_binary() -> PathBuf {
 
 async fn start_relay(key: &AccessKey) -> (RelayProcess, String) {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    start_relay_on(key, port).await
+}
+
+async fn start_relay_on(key: &AccessKey, port: u16) -> (RelayProcess, String) {
     let bin = relay_binary();
     assert!(bin.exists(), "build the relay first: cargo build --manifest-path relay/Cargo.toml ({})", bin.display());
     let child = Command::new(bin)
@@ -270,6 +274,28 @@ mod real {
         eprintln!("{out}");
         assert!(out.starts_with("through-the-relay"));
         assert!(owner.dto().shares[0].sessions.iter().any(|s| s.who == "Dev PC"));
+
+        // The screen, through the tunnel.
+        let opened = crate::scrcpy::open(adb.path(), &addr, "adbqr test (remote)", true);
+        eprintln!("scrcpy: {opened:?}");
+        assert!(opened.is_ok());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        // The relay goes away and comes back: both sides reconnect on their own and adb gets the phone back.
+        let port: u16 = server.rsplit(':').next().unwrap().parse().unwrap();
+        drop(_relay);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (_relay, _) = start_relay_on(&key, port).await;
+        let start = Instant::now();
+        loop {
+            let back = adb.shell(&addr, "echo back").is_ok_and(|o| o == "back");
+            if back {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "no reconnect: {}", dev.dto().saved[0].text);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        eprintln!("reconnected after {:?}", start.elapsed());
 
         // Clean up: disconnect, stop sharing (adbd goes back to USB mode).
         dev.set_connect(&dev.dto().saved[0].share, false).unwrap();
