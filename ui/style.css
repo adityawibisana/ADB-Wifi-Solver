@@ -105,7 +105,7 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.01em; displ
 .adb-edit input { flex: 1; min-width: 0; }
 .adb-error { color: var(--danger); font-size: 12px; text-align: right; }
 
-input[type="text"], input[type="number"] {
+input[type="text"], input[type="number"], input[type="password"] {
   height: 32px;
   padding: 0 10px;
   border: 1px solid var(--border);
@@ -968,3 +968,26 @@ details.fw-step > :not(summary) { margin-top: 10px; }
 #lc-help code, kbd { padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: var(--text); font: 12px var(--mono); }
 #lc-help .modal-body { user-select: text; }
 #lc-help { width: min(680px, calc(100vw - 32px)); }
+
+/* ---------- Remote ---------- */
+
+.remote {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(280px, 340px);
+  align-items: start;
+  gap: 14px;
+  padding: 14px 18px;
+  overflow: auto;
+}
+.rm-server { grid-column: 3; grid-row: 1 / span 2; }
+.rm-body { display: flex; flex-direction: column; gap: 12px; padding: 14px 18px 18px; }
+.rm-field { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.rm-field input { width: 100%; }
+.rm-field small { color: var(--faint); font-weight: 400; }
+.rm-field input.bad { border-color: var(--danger); }
+.rm-key { display: flex; gap: 6px; align-items: center; }
+.rm-key input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; }
+.pill.ok { background: var(--accent-soft); color: var(--accent-text); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
