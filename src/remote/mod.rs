@@ -42,6 +42,8 @@ pub trait Host: Send + Sync + 'static {
     fn phone(&self, serialno: &str) -> Option<Phone>;
     fn log(&self, line: String);
     fn changed(&self);
+    /// Someone asks to pair: get the owner's attention (flash the taskbar button).
+    fn attention(&self) {}
 
     /// Makes the phone's adbd reachable on a local port: returns its adb serial, the port, and whether this turned
     /// on `adb tcpip`. Blocks.
@@ -281,6 +283,25 @@ impl Remote {
         config.save(&path).map_err(|e| format!("Could not save {}: {e}", path.display()))
     }
 
+    /// Logs `line` and appends it, with the time, to `remote-audit.log` next to `remote.json`: who asked, who was
+    /// allowed or denied, who connected when and how much data moved.
+    fn audit(&self, line: String) {
+        self.log(format!("remote: {line}"));
+        let Some(path) = self.path.lock().unwrap().as_ref().map(|p| p.with_file_name(AUDIT_FILE)) else { return };
+        // Keep it from growing forever: past 1 MB the old part moves to remote-audit.old.log.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+            let _ = std::fs::rename(&path, path.with_file_name("remote-audit.old.log"));
+        }
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+        if let Ok(mut file) = file {
+            let _ = writeln!(file, "{}  {line}", timestamp(now()));
+        }
+    }
+
     fn save_quietly(&self) {
         if let Err(e) = self.save() {
             self.log(format!("remote: {e}"));
@@ -507,7 +528,7 @@ impl Remote {
         if let Some(serialno) = restore {
             self.restore_usb(serialno);
         }
-        self.log(format!("remote: {} sharing {title}", if on { "resumed" } else { "stopped" }));
+        self.audit(format!("{} sharing {title}", if on { "started" } else { "stopped" }));
         self.save()?;
         self.wake.notify_one();
         self.changed();
@@ -564,6 +585,8 @@ impl Remote {
             let Some(s) = c.share_mut(id) else { return Err("That phone isn't shared.".into()) };
             s.code = code;
         }
+        let title = self.config.lock().unwrap().share(id).map(|s| s.phone.title()).unwrap_or_default();
+        self.audit(format!("new code for {title}; the old one no longer works"));
         self.save()?;
         self.wake.notify_one();
         self.changed();
@@ -572,8 +595,19 @@ impl Remote {
 
     /// Removes an agreed device and ends its sessions. It has to ask again with the code.
     pub fn revoke_device(&self, id: &str, key: &str) -> Result<(), String> {
-        if let Some(s) = self.config.lock().unwrap().share_mut(id) {
-            s.agreed.retain(|a| a.key != key);
+        let revoked = {
+            let mut c = self.config.lock().unwrap();
+            let s = c.share_mut(id);
+            let found = s.as_ref().and_then(|s| s.agreed.iter().find(|a| a.key == key)).map(|a| a.name.clone());
+            let title = s.as_ref().map(|s| s.phone.title()).unwrap_or_default();
+            if let Some(s) = s {
+                s.agreed.retain(|a| a.key != key);
+            }
+            found.map(|name| (name, title))
+        };
+        if let Some((name, title)) = revoked {
+            let fingerprint = e2e::decode(key).map(|k| e2e::fingerprint(&k)).unwrap_or_default();
+            self.audit(format!("revoked {name} ({fingerprint}) for {title}"));
         }
         self.stop_sessions(|a| a.share == id && a.key == key);
         self.save()?;
@@ -664,6 +698,23 @@ impl Remote {
     }
 }
 
+const AUDIT_FILE: &str = "remote-audit.log";
+
+/// `2026-11-29 09:40:00 UTC`.
+fn timestamp(secs: u64) -> String {
+    // Days to a civil date: http://howardhinnant.github.io/date_algorithms.html#civil_from_days
+    let z = (secs / 86_400) as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let t = secs % 86_400;
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", t / 3600, t % 3600 / 60, t % 60)
+}
+
 pub fn local_addr(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
@@ -722,6 +773,24 @@ mod tests {
         assert_ne!(remote.dto().shares[0].code, code);
         remote.remove_share(&id).unwrap();
         assert!(remote.dto().shares.is_empty());
+    }
+
+    #[test]
+    fn timestamps_are_utc_dates() {
+        assert_eq!(timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(timestamp(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(timestamp(1_795_945_240), "2026-11-29 09:40:40 UTC");
+    }
+
+    #[test]
+    fn audit_lines_go_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("adbqr-audit-test-{}", std::process::id()));
+        let remote = Remote::default();
+        remote.load(&dir.join("remote.json"));
+        remote.audit("allowed Dev PC to debug Pixel 8".into());
+        let text = std::fs::read_to_string(dir.join(AUDIT_FILE)).unwrap();
+        assert!(text.trim_end().ends_with("UTC  allowed Dev PC to debug Pixel 8"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
