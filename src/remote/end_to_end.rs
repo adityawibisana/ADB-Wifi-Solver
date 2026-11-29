@@ -139,6 +139,21 @@ async fn round_trip(port: u16, data: &[u8]) -> std::io::Result<Vec<u8>> {
 async fn end_to_end() {
     let key = AccessKey::generate();
     let (_relay, server) = start_relay(&key).await;
+    whole_flow(&server, &key).await;
+}
+
+/// The same against a deployed relay:
+/// `ADBQR_TEST_SERVER=wss://... ADBQR_TEST_KEY=ak_... cargo test -- --ignored deployed_relay`
+#[tokio::test]
+#[ignore = "needs ADBQR_TEST_SERVER and ADBQR_TEST_KEY"]
+async fn deployed_relay() {
+    let server = std::env::var("ADBQR_TEST_SERVER").expect("ADBQR_TEST_SERVER");
+    let key = AccessKey::parse(&std::env::var("ADBQR_TEST_KEY").expect("ADBQR_TEST_KEY")).expect("a valid key");
+    whole_flow(&server, &key).await;
+}
+
+async fn whole_flow(server: &str, key: &AccessKey) {
+    let (server, key) = (server.to_string(), key.clone());
 
     let owner = remote(&server, &key, "Owner PC", echo_phone().await);
     owner.share_phone("SN1").unwrap();
