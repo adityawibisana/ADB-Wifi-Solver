@@ -133,7 +133,16 @@ pub fn stop(remote: &Arc<Remote>, share: &str) {
 /// Listens for adb and keeps it connected, until stopped.
 async fn link(remote: Arc<Remote>, share: String) {
     let Some(saved) = remote.saved_of(&share) else { return };
-    let listener = match TcpListener::bind(("127.0.0.1", saved.port)).await {
+    // A link being restarted may not have let go of the port yet; give it a moment before moving.
+    let mut bound = TcpListener::bind(("127.0.0.1", saved.port)).await;
+    for _ in 0..20 {
+        if bound.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bound = TcpListener::bind(("127.0.0.1", saved.port)).await;
+    }
+    let listener = match bound {
         Ok(l) => l,
         Err(_) => {
             // Something else took the port; move to another one.
@@ -169,6 +178,7 @@ async fn keep_connected(remote: &Arc<Remote>, share: &str, addr: &str) {
         match state.as_deref() {
             Some("device") => {
                 wait = RETRY_FIRST;
+                next = Instant::now();
                 remote.set_link(share, |l| {
                     l.state = "connected";
                     l.text = String::new();
@@ -183,6 +193,10 @@ async fn keep_connected(remote: &Arc<Remote>, share: &str, addr: &str) {
                     tokio::time::sleep(RETRY_FIRST).await;
                     continue;
                 };
+                // adb calls it connected as soon as TCP connects, even when the tunnel fails right after; only a
+                // phone that comes online resets the wait.
+                next = Instant::now() + wait;
+                wait = (wait * 2).min(RETRY_MAX);
                 let a = addr.to_string();
                 let offline = state.is_some();
                 let result = tokio::task::spawn_blocking(move || {
@@ -193,19 +207,14 @@ async fn keep_connected(remote: &Arc<Remote>, share: &str, addr: &str) {
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
-                match result {
-                    Ok(_) => wait = RETRY_FIRST,
-                    Err(e) => {
-                        remote.set_link(share, |l| {
-                            l.state = "error";
-                            // A tunnel's own reason says more than adb's "failed to connect".
-                            if l.text.is_empty() || l.text == "Starting..." {
-                                l.text = e;
-                            }
-                        });
-                        next = Instant::now() + wait;
-                        wait = (wait * 2).min(RETRY_MAX);
-                    }
+                if let Err(e) = result {
+                    remote.set_link(share, |l| {
+                        l.state = "error";
+                        // A tunnel's own reason says more than adb's "failed to connect".
+                        if l.text.is_empty() || l.text == "Starting..." {
+                            l.text = e;
+                        }
+                    });
                 }
             }
             _ => {}
@@ -248,12 +257,13 @@ async fn carry(remote: &Arc<Remote>, share: &str, tcp: TcpStream) -> Result<(), 
     };
     let channel = match e2e::tunnel_as_developer(&mut ws, &me, &sharer_key).await {
         Ok(c) => c,
-        Err(e2e::Error::Closed) => {
-            return Err(format!("{owner} removed this PC from {title}'s agreed devices. Enter the code again to ask again."))
-        }
+        Err(e2e::Error::Closed) => return Err(format!("Lost the connection to {owner}'s PC.")),
         Err(e) => return Err(e.to_string()),
     };
     let ready: Ready = channel.recv_json(&mut ws, READY_TIMEOUT).await.map_err(|e| format!("{title}: {e}"))?;
+    if ready.not_allowed {
+        return Err(format!("{owner} removed this PC from {title}'s allowed PCs. Enter the code again to ask again."));
+    }
     if let Some(e) = ready.error {
         return Err(format!("On {owner}'s PC: {e}"));
     }

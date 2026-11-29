@@ -42,6 +42,9 @@ pub enum PairReply {
 #[derive(Serialize, Deserialize)]
 pub struct Ready {
     pub error: Option<String>,
+    /// The developer's PC isn't on the phone's allowed list (any more).
+    #[serde(default)]
+    pub not_allowed: bool,
 }
 
 /// Runs for the whole app: shares while there's something to share and a relay to share it on.
@@ -78,6 +81,8 @@ async fn control(remote: &Arc<Remote>, server: &str, key: &AccessKey) -> Result<
     client::send(&mut ws, &Msg::Register { shares: registered.clone() }).await.map_err(|e| e.to_string())?;
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
+    // The relay answers every ping; silence this long means the connection is dead without having said so.
+    let mut heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
             _ = remote.wake.notified() => {
@@ -93,9 +98,13 @@ async fn control(remote: &Arc<Remote>, server: &str, key: &AccessKey) -> Result<
                 }
             }
             _ = ping.tick() => {
+                if heard.elapsed() > PING_EVERY * 3 {
+                    return Err("The relay stopped answering.".into());
+                }
                 client::send(&mut ws, &Msg::Ping).await.map_err(|e| e.to_string())?;
             }
             message = ws.next() => {
+                heard = tokio::time::Instant::now();
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
                     Some(Ok(Message::Close(_))) | None => return Err("The relay closed the connection.".into()),
@@ -210,10 +219,17 @@ async fn pair(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: Stri
         if let Some(host) = remote.host() {
             host.attention();
         }
+        let gone = async {
+            while let Some(Ok(message)) = ws.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        };
         let answer = tokio::select! {
             answer = tokio::time::timeout(APPROVAL_TIMEOUT, rx) => matches!(answer, Ok(Ok(true))),
             // The developer gave up.
-            _ = ws.next() => false,
+            _ = gone => false,
         };
         remote.approvals.lock().unwrap().retain(|a| a.id != id);
         remote.changed();
@@ -237,15 +253,16 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
     let mut ws = client::join(server, key, &Msg::Accept { session }).await.map_err(|e| format!("tunnel: {e}"))?;
     let me = remote.identity().ok_or("tunnel: no identity key")?;
     let (_, phone) = remote.share_phone_of(share).ok_or("tunnel: that phone isn't shared any more")?;
-    let channel = match e2e::tunnel_as_sharer(&mut ws, &me, |k| remote.is_agreed(share, &e2e::encode(k))).await {
-        Ok(c) => c,
-        Err(e2e::Error::NotAllowed) => {
-            remote.audit(format!("refused a PC that isn't allowed for {}", phone.title()));
-            return Ok(());
-        }
-        Err(e) => return Err(format!("tunnel: {e}")),
-    };
+    // Finish the handshake with anyone, so a PC that isn't allowed (any more) can be told so, encrypted. It gets
+    // nothing else.
+    let channel = e2e::tunnel_as_sharer(&mut ws, &me, |_| true).await.map_err(|e| format!("tunnel: {e}"))?;
     let dev_key = e2e::encode(channel.remote_key());
+    if !remote.is_agreed(share, &dev_key) {
+        let fingerprint = e2e::fingerprint(channel.remote_key());
+        remote.audit(format!("refused a PC that isn't allowed for {} ({fingerprint})", phone.title()));
+        let _ = channel.send_json(&mut ws, &Ready { error: None, not_allowed: true }).await;
+        return Ok(());
+    }
     let who = remote.agreed_name(share, &dev_key);
     let session = Session { remote: remote.clone(), share: share.to_string(), who, dev_key, title: phone.title() };
     let direct = remote.config.lock().unwrap().share(share).is_some_and(|s| s.direct);
@@ -289,7 +306,7 @@ struct Session {
 impl Session {
     /// Tells the developer why the phone can't be reached and ends the session.
     async fn refuse<L: e2e::Link>(&self, mut ws: L, channel: e2e::Channel, why: String) -> Result<(), String> {
-        let _ = channel.send_json(&mut ws, &Ready { error: Some(why.clone()) }).await;
+        let _ = channel.send_json(&mut ws, &Ready { error: Some(why.clone()), not_allowed: false }).await;
         Err(format!("{} couldn't reach {}: {why}", self.who, self.title))
     }
 
@@ -300,7 +317,7 @@ impl Session {
         S: AsyncRead + AsyncWrite + Send,
     {
         let Session { remote, share, who, dev_key, title } = self;
-        channel.send_json(&mut ws, &Ready { error: None }).await.map_err(|e| format!("tunnel: {e}"))?;
+        channel.send_json(&mut ws, &Ready { error: None, not_allowed: false }).await.map_err(|e| format!("tunnel: {e}"))?;
         let id = remote.next_id();
         let (sent, received, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
         remote.sessions.lock().unwrap().push(Active {
