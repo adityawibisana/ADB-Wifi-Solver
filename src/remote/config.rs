@@ -1,4 +1,5 @@
-//! `remote.json` in the app's config folder: the relay settings, and later the shared and saved phones.
+//! `remote.json` in the app's config folder: the relay settings, this install's identity, the phones it shares
+//! and the remote phones it connects to.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -12,6 +13,78 @@ pub struct Config {
     pub key: String,
     /// What the other person sees: "<name> wants to debug Pixel 8". Empty means this PC's name.
     pub name: String,
+    /// This install's X25519 key pair, base64url. Made on first start.
+    pub identity: Option<IdentityKeys>,
+    /// Phones this PC shares.
+    pub shares: Vec<Share>,
+    /// Remote phones this PC paired with.
+    pub saved: Vec<Saved>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct IdentityKeys {
+    pub private: String,
+    pub public: String,
+}
+
+/// What a phone says about itself, passed to the developer when pairing.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Phone {
+    pub serialno: String,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub android: Option<String>,
+}
+
+impl Phone {
+    pub fn title(&self) -> String {
+        self.name.clone().or_else(|| self.model.clone()).unwrap_or_else(|| self.serialno.clone())
+    }
+}
+
+/// A phone this PC shares.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Share {
+    /// Random id the relay and agreed developers know it by.
+    pub id: String,
+    pub phone: Phone,
+    /// 6 digits. Changes only on Revoke code.
+    pub code: String,
+    /// Registered with the relay. Off after Stop sharing.
+    pub sharing: bool,
+    pub agreed: Vec<Agreed>,
+    /// adbqr turned on `adb tcpip`, so it turns it off when sharing stops.
+    pub tcpip_by_us: bool,
+}
+
+/// A developer the owner allowed for a shared phone. They reconnect without asking.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Agreed {
+    /// Their identity key, base64url.
+    pub key: String,
+    pub name: String,
+    /// Unix seconds.
+    pub added: u64,
+    pub last: u64,
+}
+
+/// A remote phone this PC paired with.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Saved {
+    pub share: String,
+    /// The owner's identity key, base64url: tunnels only talk to that key.
+    pub sharer_key: String,
+    pub owner: String,
+    pub phone: Phone,
+    /// adb reaches the phone at `127.0.0.1:<port>`. Kept between runs so its adb serial stays the same.
+    pub port: u16,
+    /// Keep the tunnel up and adb connected.
+    pub connect: bool,
+    pub added: u64,
 }
 
 impl Config {
@@ -28,6 +101,33 @@ impl Config {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    pub fn share(&self, id: &str) -> Option<&Share> {
+        self.shares.iter().find(|s| s.id == id)
+    }
+
+    pub fn share_mut(&mut self, id: &str) -> Option<&mut Share> {
+        self.shares.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn saved(&self, share: &str) -> Option<&Saved> {
+        self.saved.iter().find(|s| s.share == share)
+    }
+
+    pub fn saved_mut(&mut self, share: &str) -> Option<&mut Saved> {
+        self.saved.iter_mut().find(|s| s.share == share)
+    }
+
+    /// A random 6-digit code no other share of this PC uses.
+    pub fn new_code(&self) -> String {
+        use rand::Rng;
+        loop {
+            let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
+            if !self.shares.iter().any(|s| s.code == code) {
+                return code;
+            }
+        }
     }
 }
 
@@ -47,7 +147,8 @@ mod tests {
     fn saves_and_loads() {
         let dir = std::env::temp_dir().join(format!("adbqr-remote-test-{}", std::process::id()));
         let path = dir.join("remote.json");
-        let config = Config { server: "wss://r".into(), key: "k".repeat(40), name: "Me".into() };
+        let share = Share { id: "s1".into(), code: "482913".into(), sharing: true, ..Share::default() };
+        let config = Config { server: "wss://r".into(), key: "k".repeat(40), name: "Me".into(), shares: vec![share], ..Config::default() };
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
         let _ = std::fs::remove_dir_all(&dir);
@@ -56,5 +157,26 @@ mod tests {
     #[test]
     fn missing_or_broken_file_is_empty() {
         assert_eq!(Config::load(Path::new("does/not/exist.json")), Config::default());
+    }
+
+    #[test]
+    fn codes_are_six_digits_and_unique() {
+        let mut config = Config::default();
+        for _ in 0..50 {
+            let code = config.new_code();
+            assert!(code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()), "{code}");
+            assert!(!config.shares.iter().any(|s| s.code == code));
+            config.shares.push(Share { code, ..Share::default() });
+        }
+    }
+
+    #[test]
+    fn phone_title_prefers_the_name() {
+        let mut phone = Phone { serialno: "R5".into(), ..Phone::default() };
+        assert_eq!(phone.title(), "R5");
+        phone.model = Some("SM-S918B".into());
+        assert_eq!(phone.title(), "SM-S918B");
+        phone.name = Some("Galaxy S23 Ultra".into());
+        assert_eq!(phone.title(), "Galaxy S23 Ultra");
     }
 }

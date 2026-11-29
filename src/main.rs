@@ -58,6 +58,16 @@ fn main() {
             app::reveal_file,
             app::remote_save,
             app::remote_test,
+            app::remote_share,
+            app::remote_set_sharing,
+            app::remote_remove_share,
+            app::remote_revoke_code,
+            app::remote_revoke_device,
+            app::remote_approve,
+            app::remote_pair,
+            app::remote_dismiss_pairing,
+            app::remote_set_connect,
+            app::remote_forget,
         ])
         .run(tauri::generate_context!())
         .expect("could not start adbqr");

@@ -634,6 +634,8 @@ function lcPhoneStatus(p) {
     const parts = specs(p);
     if (p.via === "usb") parts.push("USB");
     if (p.via === "emulator") parts.push("Emulator");
+    // First, so it isn't cut off.
+    if (p.via === "remote") parts.unshift(p.owner ? `Remote, ${p.owner}'s` : "Remote");
     return { text: detail(parts, p.serialno), cls: "" };
   }
   switch (s.kind) {
