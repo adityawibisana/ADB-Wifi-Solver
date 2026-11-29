@@ -274,7 +274,9 @@ where
         let _ = link_tx.send(Message::Close(None)).await;
     };
     let down = async {
-        while let Some(Ok(message)) = link_rx.next().await {
+        // Pings go out every KEEPALIVE and the other end answers, so this long without anything means the link is
+        // dead even if no error says so (a laptop asleep, a dropped Wi-Fi without a reset).
+        while let Ok(Some(Ok(message))) = tokio::time::timeout(KEEPALIVE * 3, link_rx.next()).await {
             match message {
                 Message::Binary(data) => {
                     let Ok(plain) = channel.open(&data) else { break };
