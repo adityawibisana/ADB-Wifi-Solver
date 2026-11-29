@@ -1263,6 +1263,28 @@ pub fn remote_forget(shared: S, share: String) -> Result<(), String> {
     shared.remote.forget(&share)
 }
 
+/// Opens a connected remote phone's screen in scrcpy.
+#[tauri::command]
+pub async fn remote_control_screen(shared: S<'_>, share: String) -> Result<String, String> {
+    let adb = shared.adb().ok_or("adb wasn't found.")?;
+    let (addr, title) = shared.remote.screen_target(&share).ok_or("Unknown remote phone.")?;
+    let online = shared.devices.lock().unwrap().devices.iter().any(|d| d.serial == addr && d.state == "device");
+    if !online {
+        return Err(format!("{title} isn't connected yet."));
+    }
+    let s = shared.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::scrcpy::open(adb.path(), &addr, &format!("{title} (remote)"), true)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match &result {
+        Ok(m) => s.log(format!("scrcpy: {m}")),
+        Err(e) => s.log(format!("scrcpy: {e}")),
+    }
+    result
+}
+
 /// Sends `changed` to the window when something changed, at most every [`EMIT_INTERVAL`].
 fn spawn_emitter(shared: Arc<Shared>) {
     thread::spawn(move || loop {

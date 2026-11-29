@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Waits between `adb connect` tries that fail, doubling up to the maximum.
 const RETRY_FIRST: Duration = Duration::from_secs(3);
-const RETRY_MAX: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 /// The owner's PC may need a while for `adb tcpip`.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 

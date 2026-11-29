@@ -12,6 +12,7 @@ mod net;
 mod pairing;
 mod qr;
 mod remote;
+mod scrcpy;
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -68,6 +69,7 @@ fn main() {
             app::remote_dismiss_pairing,
             app::remote_set_connect,
             app::remote_forget,
+            app::remote_control_screen,
         ])
         .run(tauri::generate_context!())
         .expect("could not start adbqr");

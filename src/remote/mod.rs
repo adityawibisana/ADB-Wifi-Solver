@@ -309,6 +309,12 @@ impl Remote {
         self.config.lock().unwrap().server.clone()
     }
 
+    /// A saved remote phone's adb serial and name, for opening its screen.
+    pub fn screen_target(&self, share: &str) -> Option<(String, String)> {
+        let c = self.config.lock().unwrap();
+        c.saved(share).map(|s| (local_addr(s.port), s.phone.title()))
+    }
+
     /// The remote phone adb knows as `serial` (`127.0.0.1:<port>`), and its owner's name.
     pub fn local_phone(&self, serial: &str) -> Option<(Phone, String)> {
         let c = self.config.lock().unwrap();
