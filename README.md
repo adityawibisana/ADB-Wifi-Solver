@@ -105,9 +105,23 @@ Each phone starts with its last 500 lines, then follows new ones. Lines are list
 
 **Reading and saving.** Click a line to see all of it below the list, with its phone, time, PID, TID, app and tag; Shift+click selects a range. **Copy** (or Ctrl+C) copies the selected lines, or every line shown if none are selected. **Save** writes the lines shown to `logcat-<date>-<time>.txt` in your Downloads folder. **Pause** freezes the list while lines keep arriving; **Resume** adds them. Scrolling up stops following new lines; **Jump to bottom** or End starts again. **Clear** empties the list; the phones keep streaming. Ctrl+F jumps to the filter box.
 
+### Remote debugging
+
+The **Remote** tab lets you run adb on your PC against a phone attached to someone else's PC on another network, with no port forwarding. Both PCs run adbqr and connect out to a relay server ([`relay/`](relay)) that you run yourself.
+
+**Setting up.** Under **Relay server**, enter the relay's address (`wss://relay.example.com`) and its access key, and the name the other person should see. **Test connection** says whether the address or the key is wrong. Both people enter the same address and key. They're saved in `remote.json` in the app's config folder.
+
+**Sharing a phone** (the person who has it). Pick a connected phone under **Share a phone** and click **Share**. It gets a 6-digit code, like `482 913`; read it to the person who'll debug it. The code stays the same until you click **New code**. The first time someone uses the code, adbqr asks *"<name> wants to debug <phone>: Allow / Deny"*, with their key's fingerprint, and flashes in the taskbar. Allowed PCs are listed under the phone and reconnect on their own later; **Revoke** removes one. While someone is connected, a banner on every tab shows who, for how long and how much data moved, with **Stop**. **Stop sharing** ends the sessions and takes the phone off the relay; **Share again** brings it back with the same code and allowed PCs.
+
+By default nothing changes on the phone: adbqr answers the other PC's adb itself and passes everything to your own adb, so the phone can be on USB, Wi-Fi or Wireless debugging. Ticking **Use adb tcpip** connects them to the phone's own adbd instead, with `adb tcpip 5555`; the phone then also asks to allow their PC, but port 5555 is open on the phone's network while it's shared (adbqr runs `adb usb` when sharing stops).
+
+**Connecting to a shared phone** (the developer). Enter the code under **Connect to a shared phone**. Once the owner allows it, the phone is listed under **Remote phones** and adb has it as `127.0.0.1:<port>`, the same port every time: run any adb command with `-s 127.0.0.1:<port>`, use it from Android Studio, or tick it in the Logcat tab, where it's marked *Remote* with its owner's name. **Control screen** opens its screen in [scrcpy](https://github.com/Genymobile/scrcpy) if that's installed. adbqr keeps it connected, also after the network or the relay drops, until you click **Disconnect**.
+
+**Security.** The two adbqr PCs encrypt everything end to end; the relay only passes along data it can't read. The code is turned into a key with SPAKE2, so it can't be guessed from recorded traffic, and a wrong code fails. After pairing, each PC knows the other's key, and the owner's adbqr only answers PCs it allowed. Every request, allow, deny, connection (with how much data moved) and revoke is written to `remote-audit.log` next to `remote.json`.
+
 ### Other controls
 
-- **Devices** and **Logcat** (top bar) switch between pairing and managing phones, and reading their logs. adbqr opens on the tab you used last.
+- **Devices**, **Logcat** and **Remote** (top bar) switch between pairing and managing phones, reading their logs, and remote debugging. adbqr opens on the tab you used last.
 
 - **adb** (top bar): the adb that's in use. Click **Change** to point at a different `adb` or platform-tools folder.
 - **Show adb log** (bottom): every adb command adbqr ran and what it printed, with **Copy** and **Clear**. Useful when something goes wrong.
@@ -164,6 +178,8 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs), with the mDNS client in [`src/mdns.rs`](src/mdns.rs), the ARP, gateway and port-scan helpers in [`src/net.rs`](src/net.rs), and the remembered phones in [`src/history.rs`](src/history.rs).
 
 The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page reads new lines a few times a second and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
+
+Remote debugging is in [`src/remote/`](src/remote): the relay client and settings, the end-to-end encryption ([`e2e.rs`](src/remote/e2e.rs): SPAKE2, then Noise `XXpsk3` to pair and `IK` for tunnels), the owner's side ([`share.rs`](src/remote/share.rs)), the developer's side ([`connect.rs`](src/remote/connect.rs)) and the adbd stand-in that carries adb's device protocol to the owner's adb server ([`bridge.rs`](src/remote/bridge.rs)). The relay is its own crate in [`relay/`](relay), and what both sides share is in [`proto/`](proto).
 
 The window is built with [Tauri](https://tauri.app). The Rust side ([`src/`](src)) runs adb and does the pairing; the page in [`ui/`](ui) fetches the app's state from it and redraws whenever it changes.
 

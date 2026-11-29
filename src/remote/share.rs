@@ -189,9 +189,10 @@ async fn pair(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: Stri
     let mut ws = client::join(server, key, &Msg::Accept { session }).await.map_err(|e| format!("pairing: {e}"))?;
     let (code, phone) = remote.share_phone_of(share).ok_or("pairing: that phone isn't shared any more")?;
     let me = remote.identity().ok_or("pairing: no identity key")?;
-    let channel = e2e::pair_as_sharer(&mut ws, &code, &me)
-        .await
-        .map_err(|_| format!("pairing: someone tried a wrong code for {}", phone.title()))?;
+    let Ok(channel) = e2e::pair_as_sharer(&mut ws, &code, &me).await else {
+        remote.audit(format!("someone tried a wrong code for {}", phone.title()));
+        return Ok(());
+    };
     let hello: Hello = channel.recv_json(&mut ws, Duration::from_secs(15)).await.map_err(|e| format!("pairing: {e}"))?;
     let who: String = hello.name.trim().chars().take(60).collect();
     let who = if who.is_empty() { "Someone".to_string() } else { who };
@@ -203,9 +204,12 @@ async fn pair(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: Stri
         let (tx, rx) = oneshot::channel();
         let id = remote.next_id();
         let fingerprint = e2e::fingerprint(channel.remote_key());
+        remote.audit(format!("{who} ({fingerprint}) asks to debug {}", phone.title()));
         remote.approvals.lock().unwrap().push(Approval { id, share: share.to_string(), who: who.clone(), fingerprint, answer: Some(tx) });
-        remote.log(format!("remote: {who} asks to debug {}", phone.title()));
         remote.changed();
+        if let Some(host) = remote.host() {
+            host.attention();
+        }
         let answer = tokio::select! {
             answer = tokio::time::timeout(APPROVAL_TIMEOUT, rx) => matches!(answer, Ok(Ok(true))),
             // The developer gave up.
@@ -217,10 +221,10 @@ async fn pair(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: Stri
     };
     let reply = if allowed {
         remote.agree(share, &dev_key, &who);
-        remote.log(format!("remote: allowed {who} to debug {}", phone.title()));
+        remote.audit(format!("allowed {who} ({}) to debug {}", e2e::fingerprint(channel.remote_key()), phone.title()));
         PairReply::Approved { share: share.to_string(), owner: remote.name(), phone }
     } else {
-        remote.log(format!("remote: denied {who}"));
+        remote.audit(format!("denied {who} ({}) for {}", e2e::fingerprint(channel.remote_key()), phone.title()));
         PairReply::Denied { reason: "The phone's owner didn't allow it.".into() }
     };
     let _ = channel.send_json(&mut ws, &reply).await;
@@ -235,7 +239,10 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
     let (_, phone) = remote.share_phone_of(share).ok_or("tunnel: that phone isn't shared any more")?;
     let channel = match e2e::tunnel_as_sharer(&mut ws, &me, |k| remote.is_agreed(share, &e2e::encode(k))).await {
         Ok(c) => c,
-        Err(e2e::Error::NotAllowed) => return Err(format!("refused a device that isn't agreed for {}", phone.title())),
+        Err(e2e::Error::NotAllowed) => {
+            remote.audit(format!("refused a PC that isn't allowed for {}", phone.title()));
+            return Ok(());
+        }
         Err(e) => return Err(format!("tunnel: {e}")),
     };
     let dev_key = e2e::encode(channel.remote_key());
@@ -306,7 +313,7 @@ impl Session {
             received: received.clone(),
             stop: stop.clone(),
         });
-        remote.log(format!("remote: {who} connected to {title}"));
+        remote.audit(format!("{who} connected to {title}"));
         remote.touch_agreed(&share, &dev_key);
         remote.changed();
 
@@ -323,8 +330,8 @@ impl Session {
         }
         remote.sessions.lock().unwrap().retain(|a| a.id != id);
         remote.touch_agreed(&share, &dev_key);
-        remote.log(format!(
-            "remote: {who} disconnected from {title} ({} sent to the phone, {} back)",
+        remote.audit(format!(
+            "{who} disconnected from {title} ({} sent to the phone, {} back)",
             bytes(received.load(Ordering::Relaxed)),
             bytes(sent.load(Ordering::Relaxed)),
         ));

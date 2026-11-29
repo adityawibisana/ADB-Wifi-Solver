@@ -46,7 +46,7 @@ impl Remote {
 pub async fn pair(remote: Arc<Remote>, code: String) {
     match try_pair(&remote, &code).await {
         Ok(title) => {
-            remote.log(format!("remote: paired with {title}"));
+            remote.audit(format!("paired with {title}"));
             remote.pairing_status(false, true, format!("Allowed. {title} is added below and connecting."));
         }
         Err(e) => {

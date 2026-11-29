@@ -1205,6 +1205,12 @@ impl remote::Host for Shared {
     fn changed(&self) {
         Shared::changed(self)
     }
+
+    fn attention(&self) {
+        if let Some(window) = self.handle.get_webview_window("main") {
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+    }
 }
 
 /// Starts sharing a connected phone, by serial number.
