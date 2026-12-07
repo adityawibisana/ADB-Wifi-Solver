@@ -76,10 +76,15 @@ async fn try_pair(remote: &Arc<Remote>, code: &str) -> Result<String, String> {
     };
     let wrong_code = "The code didn't match. Check it with the phone's owner.";
     remote.pairing_status(true, false, "Checking the code...");
-    let channel = e2e::pair_as_developer(&mut ws, code, &me).await.map_err(|_| wrong_code)?;
-    channel.send_json(&mut ws, &Hello { name: remote.name() }).await.map_err(|_| wrong_code)?;
+    // The owner's adbqr hangs up on a code that doesn't match; anything else is a real error.
+    let failed = |e: e2e::Error| match e {
+        e2e::Error::Closed => wrong_code.to_string(),
+        e => format!("Pairing failed: {e}"),
+    };
+    let channel = e2e::pair_as_developer(&mut ws, code, &me).await.map_err(failed)?;
+    channel.send_json(&mut ws, &Hello { name: remote.name() }).await.map_err(failed)?;
     remote.pairing_status(true, false, "Waiting for the owner to allow this PC...");
-    let reply: PairReply = match channel.recv_json(&mut ws, APPROVAL_TIMEOUT + Duration::from_secs(10)).await {
+    let reply: PairReply = match channel.recv_json_patiently(&mut ws, APPROVAL_TIMEOUT + Duration::from_secs(10)).await {
         Ok(reply) => reply,
         Err(e2e::Error::Closed) => return Err(wrong_code.into()),
         Err(e) => return Err(format!("Pairing failed: {e}")),

@@ -31,7 +31,7 @@ const TAG: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// WebSocket pings on an idle tunnel, so proxies in front of the relay (nginx closes idle ones after 60 s by
 /// default) and NAT routers don't drop a quiet adb connection.
-const KEEPALIVE: Duration = Duration::from_secs(20);
+pub const KEEPALIVE: Duration = Duration::from_secs(20);
 
 /// A WebSocket to the relay, in either direction (client or, in tests, server).
 pub trait Link: Stream<Item = Result<Message, tungstenite::Error>> + Sink<Message, Error = tungstenite::Error> + Unpin + Send {}
@@ -160,6 +160,23 @@ impl Channel {
     pub async fn recv_json<L: Link, T: DeserializeOwned>(&self, link: &mut L, timeout: Duration) -> Result<T, Error> {
         let frame = tokio::time::timeout(timeout, recv_frame(link)).await.map_err(|_| failed("no answer in time"))??;
         serde_json::from_slice(&self.open(&frame)?).map_err(failed)
+    }
+
+    /// Like [`Channel::recv_json`], for a long wait (a person deciding): pings the relay every [`KEEPALIVE`]
+    /// meanwhile, so a proxy in front of it doesn't drop the quiet connection.
+    pub async fn recv_json_patiently<L: Link, T: DeserializeOwned>(&self, link: &mut L, timeout: Duration) -> Result<T, Error> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(failed("no answer in time"));
+            }
+            // Cancelling recv_frame between messages loses nothing: the next message stays queued.
+            match tokio::time::timeout(left.min(KEEPALIVE), recv_frame(link)).await {
+                Ok(frame) => return serde_json::from_slice(&self.open(&frame?)?).map_err(failed),
+                Err(_) => link.send(Message::Ping(Vec::new().into())).await.map_err(|_| Error::Closed)?,
+            }
+        }
     }
 }
 

@@ -21,6 +21,9 @@ pub struct Config {
     pub shares: Vec<Share>,
     /// Remote phones this PC paired with.
     pub saved: Vec<Saved>,
+    /// Serial numbers of phones adbqr turned `adb tcpip` on for and still has to turn it off on: the phone wasn't
+    /// connected when sharing stopped, or a tunnel was still using it. Tried until the phone is connected.
+    pub usb_pending: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -93,8 +96,25 @@ pub struct Saved {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Config {
-        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    /// The saved settings, or the defaults and why when there are none. A file that exists but can't be read is
+    /// copied aside first: adbqr saves a new identity over it right after, which would lose the relay key, the
+    /// shares and every pairing.
+    pub fn load(path: &Path) -> (Config, Option<String>) {
+        let error = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
+            Err(e) => e.to_string(),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(config) => return (config, None),
+                Err(e) => e.to_string(),
+            },
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let backup = path.with_extension(format!("json.bad-{secs}"));
+        let kept = match std::fs::copy(path, &backup) {
+            Ok(_) => format!("kept it as {}", backup.display()),
+            Err(e) => format!("and could not keep a copy: {e}"),
+        };
+        (Config::default(), Some(format!("remote: could not read {} ({error}); starting empty, {kept}", path.display())))
     }
 
     /// Writes to a temporary file first, so a crash can't leave half a file.
@@ -114,6 +134,16 @@ impl Config {
 
     pub fn share_mut(&mut self, id: &str) -> Option<&mut Share> {
         self.shares.iter_mut().find(|s| s.id == id)
+    }
+
+    /// If adbqr turned `adb tcpip` on for this share, hands turning it off to [`Config::usb_pending`].
+    pub fn queue_usb(&mut self, id: &str) {
+        let Some(s) = self.share_mut(id).filter(|s| s.tcpip_by_us) else { return };
+        s.tcpip_by_us = false;
+        let serialno = s.phone.serialno.clone();
+        if !self.usb_pending.contains(&serialno) {
+            self.usb_pending.push(serialno);
+        }
     }
 
     pub fn saved(&self, share: &str) -> Option<&Saved> {
@@ -155,13 +185,27 @@ mod tests {
         let share = Share { id: "s1".into(), code: "482913".into(), sharing: true, ..Share::default() };
         let config = Config { server: "wss://r".into(), key: "k".repeat(40), name: "Me".into(), shares: vec![share], ..Config::default() };
         config.save(&path).unwrap();
-        assert_eq!(Config::load(&path), config);
+        assert_eq!(Config::load(&path), (config, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn missing_or_broken_file_is_empty() {
-        assert_eq!(Config::load(Path::new("does/not/exist.json")), Config::default());
+    fn missing_file_is_empty() {
+        assert_eq!(Config::load(Path::new("does/not/exist.json")), (Config::default(), None));
+    }
+
+    #[test]
+    fn broken_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("adbqr-remote-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("remote.json");
+        std::fs::write(&path, r#"{"server": 5}"#).unwrap();
+        let (config, why) = Config::load(&path);
+        assert_eq!(config, Config::default());
+        assert!(why.unwrap().contains("kept it as"));
+        let copies: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert!(copies.iter().any(|e| e.file_name().to_string_lossy().starts_with("remote.json.bad-")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
