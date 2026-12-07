@@ -114,8 +114,18 @@ async fn request(s: &mut TcpStream, req: &str) -> Result<(), String> {
     }
 }
 
+/// Whether the developer may open `service`. The adb server answers `host:`, `host-serial:`, `host-local:` and
+/// the like itself, even on a connection already bound to the phone, so they would reach the owner's adb server
+/// and every other phone on it (`host:transport:<other>`, `host:kill`, `host:connect:...`).
+fn allowed_service(service: &str) -> bool {
+    !service.trim_start().to_ascii_lowercase().starts_with("host")
+}
+
 /// A connection to the phone's `service` through the adb server.
 async fn open_service(server: SocketAddr, serial: &str, service: &str) -> Result<TcpStream, String> {
+    if !allowed_service(service) {
+        return Err(format!("refused {service}: only the shared phone's services can be opened"));
+    }
     let mut s = TcpStream::connect(server).await.map_err(|e| format!("adb server: {e}"))?;
     request(&mut s, &format!("host:transport:{serial}")).await?;
     request(&mut s, service).await?;
@@ -282,6 +292,16 @@ pub fn banner_for(adb: &crate::adb::Adb, serial: &str) -> Result<Banner, String>
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn refuses_host_services() {
+        for s in ["host:kill", "host:transport:other", "host-serial:x:features", "host-local:devices", " HOST:version"] {
+            assert!(!allowed_service(s), "{s}");
+        }
+        for s in ["shell:id", "sync:", "tcp:8080", "exec:cmd package list packages", "reboot:"] {
+            assert!(allowed_service(s), "{s}");
+        }
+    }
 
     #[test]
     fn packets_round_trip() {

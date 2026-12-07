@@ -488,6 +488,8 @@ impl Logcat {
             if changed {
                 self.procs_version.fetch_add(1, Ordering::Relaxed);
             }
+            // A PID can come back as another process: ask again about any that turn up unknown after this.
+            s.asked.clear();
         }
     }
 }

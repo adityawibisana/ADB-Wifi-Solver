@@ -92,6 +92,8 @@ struct Active {
     stop: Arc<Notify>,
     /// Going over the direct path, not the relay.
     direct: bool,
+    /// Through the phone's own adbd (`adb tcpip`), so `adb usb` would cut it.
+    tcpip: bool,
 }
 
 /// A developer waiting for the owner's Allow / Deny.
@@ -243,13 +245,16 @@ fn now() -> u64 {
 
 impl Remote {
     pub fn load(&self, path: &Path) -> String {
-        let config = Config::load(path);
-        let line = format!(
+        let (config, problem) = Config::load(path);
+        let mut line = format!(
             "remote: relay {}, {} shared phone(s), {} remote phone(s)",
             if config.server.is_empty() { "not set" } else { &config.server },
             config.shares.len(),
             config.saved.len()
         );
+        if let Some(problem) = problem {
+            line = format!("{problem}; {line}");
+        }
         *self.config.lock().unwrap() = config;
         *self.path.lock().unwrap() = Some(path.to_path_buf());
         line
@@ -266,6 +271,12 @@ impl Remote {
             self.save_quietly();
         }
         tauri::async_runtime::spawn(share::run(self.clone()));
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(USB_RETRY);
+            let Some(me) = me.upgrade() else { return };
+            me.restore_pending();
+        });
         let saved: Vec<String> =
             self.config.lock().unwrap().saved.iter().filter(|s| s.connect).map(|s| s.share.clone()).collect();
         for share in saved {
@@ -536,23 +547,19 @@ impl Remote {
 
     /// Starts or stops sharing. Stopping ends its sessions and turns `adb tcpip` off again if adbqr turned it on.
     pub fn set_sharing(&self, id: &str, on: bool) -> Result<(), String> {
-        let (restore, title) = {
+        let title = {
             let mut c = self.config.lock().unwrap();
             let Some(s) = c.share_mut(id) else { return Err("That phone isn't shared.".into()) };
             s.sharing = on;
             let title = s.phone.title();
-            let restore = (!on && s.tcpip_by_us).then(|| s.phone.serialno.clone());
-            if restore.is_some() {
-                s.tcpip_by_us = false;
+            if !on {
+                c.queue_usb(id);
             }
-            (restore, title)
+            title
         };
         if !on {
             self.stop_sessions(|a| a.share == id);
             self.answer_all(id, false);
-        }
-        if let Some(serialno) = restore {
-            self.restore_usb(serialno);
         }
         self.audit(format!("{} sharing {title}", if on { "started" } else { "stopped" }));
         self.save()?;
@@ -572,35 +579,46 @@ impl Remote {
 
     /// Uses `adb tcpip` and the phone's own adbd (the phone asks to allow each new PC) instead of the bridge.
     pub fn set_direct(&self, id: &str, on: bool) -> Result<(), String> {
-        let restore = {
+        {
             let mut c = self.config.lock().unwrap();
             let Some(s) = c.share_mut(id) else { return Err("That phone isn't shared.".into()) };
             s.direct = on;
-            let restore = (!on && s.tcpip_by_us).then(|| s.phone.serialno.clone());
-            if restore.is_some() {
-                s.tcpip_by_us = false;
+            if !on {
+                c.queue_usb(id);
             }
-            restore
-        };
-        // Sessions already running keep going their way; new ones use the new way.
-        if let Some(serialno) = restore {
-            self.restore_usb(serialno);
         }
+        // Sessions already running keep going their way, and adb tcpip stays on until none of them use it; new
+        // ones use the new way.
         self.save()?;
         self.changed();
         Ok(())
     }
 
-    /// Turns `adb tcpip` off again, in the background.
-    fn restore_usb(&self, serialno: String) {
+    /// Turns `adb tcpip` off again on the phones in [`Config::usb_pending`] that are connected and that no
+    /// tunnel uses. Blocks; runs every few seconds on its own thread.
+    fn restore_pending(&self) {
+        let pending = self.config.lock().unwrap().usb_pending.clone();
+        if pending.is_empty() {
+            return;
+        }
         let Some(host) = self.host().cloned() else { return };
-        std::thread::spawn(move || {
-            let (Some(adb), Some(serial)) = (host.adb(), host.serial_for(&serialno)) else { return };
+        let Some(adb) = host.adb() else { return };
+        for serialno in pending {
+            let shares: Vec<String> = {
+                let c = self.config.lock().unwrap();
+                c.shares.iter().filter(|s| s.phone.serialno == serialno).map(|s| s.id.clone()).collect()
+            };
+            if self.sessions.lock().unwrap().iter().any(|a| a.tcpip && shares.contains(&a.share)) {
+                continue;
+            }
+            let Some(serial) = host.serial_for(&serialno) else { continue }; // tried again when it's connected
             match phone::restore_usb(&adb, &serial) {
                 Ok(()) => host.log(format!("remote: {serialno} is back in USB mode; port 5555 is closed")),
                 Err(e) => host.log(format!("remote: could not turn adb tcpip off on {serialno}: {e}")),
             }
-        });
+            self.config.lock().unwrap().usb_pending.retain(|p| *p != serialno);
+            self.save_quietly();
+        }
     }
 
     /// Gives the share a new code. Agreed devices keep working; the old code stops working.
@@ -725,6 +743,8 @@ impl Remote {
 }
 
 const AUDIT_FILE: &str = "remote-audit.log";
+/// How often phones waiting for `adb usb` are tried again.
+const USB_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `2026-11-29 09:40:00 UTC`.
 fn timestamp(secs: u64) -> String {

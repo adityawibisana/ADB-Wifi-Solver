@@ -219,10 +219,17 @@ async fn pair(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: Stri
         if let Some(host) = remote.host() {
             host.attention();
         }
+        // Pings while the owner decides, so a proxy in front of the relay doesn't drop the quiet connection.
         let gone = async {
-            while let Some(Ok(message)) = ws.next().await {
-                if matches!(message, Message::Close(_)) {
-                    break;
+            loop {
+                match tokio::time::timeout(e2e::KEEPALIVE, ws.next()).await {
+                    Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => break,
+                    Ok(Some(Ok(_))) => {}
+                    Err(_) => {
+                        if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         };
@@ -264,6 +271,7 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
         return Ok(());
     }
     let who = remote.agreed_name(share, &dev_key);
+    let direct = remote.config.lock().unwrap().share(share).is_some_and(|s| s.direct);
     let session = Session {
         remote: remote.clone(),
         server: server.to_string(),
@@ -271,8 +279,8 @@ async fn tunnel(remote: &Arc<Remote>, server: &str, key: &AccessKey, session: St
         who,
         dev_key,
         title: phone.title(),
+        tcpip: direct,
     };
-    let direct = remote.config.lock().unwrap().share(share).is_some_and(|s| s.direct);
     let host = remote.host().cloned().ok_or("adbqr isn't ready yet.")?;
 
     if direct {
@@ -309,6 +317,8 @@ struct Session {
     who: String,
     dev_key: String,
     title: String,
+    /// Through the phone's own adbd (`adb tcpip`), so `adb usb` would cut it.
+    tcpip: bool,
 }
 
 impl Session {
@@ -324,7 +334,7 @@ impl Session {
         L: e2e::Link,
         S: AsyncRead + AsyncWrite + Send,
     {
-        let Session { remote, server, share, who, dev_key, title } = self;
+        let Session { remote, server, share, who, dev_key, title, tcpip } = self;
         channel.send_json(&mut ws, &Ready { error: None, not_allowed: false }).await.map_err(|e| format!("tunnel: {e}"))?;
         let enabled = !remote.config.lock().unwrap().relay_only;
         let relay_udp = if enabled { client::relay_udp(&server).await } else { None };
@@ -332,17 +342,36 @@ impl Session {
         let direct = direct_link.is_some();
         let id = remote.next_id();
         let (sent, received, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
-        remote.sessions.lock().unwrap().push(Active {
-            id,
-            share: share.clone(),
-            who: who.clone(),
-            key: dev_key.clone(),
-            since: now(),
-            sent: sent.clone(),
-            received: received.clone(),
-            stop: stop.clone(),
-            direct,
-        });
+        // Sharing stopped or the PC was revoked while the tunnel was being set up (adb tcpip can take a while), when
+        // stop_sessions had nothing to stop yet. Checked with the list held, so a stop after this finds the session.
+        let added = {
+            let mut sessions = remote.sessions.lock().unwrap();
+            let still = remote
+                .config
+                .lock()
+                .unwrap()
+                .share(&share)
+                .is_some_and(|s| s.sharing && s.agreed.iter().any(|a| a.key == dev_key));
+            if still {
+                sessions.push(Active {
+                    id,
+                    share: share.clone(),
+                    who: who.clone(),
+                    key: dev_key.clone(),
+                    since: now(),
+                    sent: sent.clone(),
+                    received: received.clone(),
+                    stop: stop.clone(),
+                    direct,
+                    tcpip,
+                });
+            }
+            still
+        };
+        if !added {
+            let _ = ws.close().await;
+            return Err(format!("{who}'s session to {title} was stopped before it started"));
+        }
         remote.audit(format!("{who} connected to {title} ({})", if direct { "direct" } else { "through the relay" }));
         remote.touch_agreed(&share, &dev_key);
         remote.changed();
@@ -386,11 +415,19 @@ async fn ready_phone(remote: &Arc<Remote>, share: &str, phone: &Phone) -> Result
     let serialno = phone.serialno.clone();
     let (serial, port, enabled) =
         tokio::task::spawn_blocking(move || host.prepare_phone(&serialno)).await.map_err(|e| e.to_string())??;
-    if enabled {
-        if let Some(s) = remote.config.lock().unwrap().share_mut(share) {
-            s.tcpip_by_us = true;
+    // Still on from an earlier share, waiting to be turned off: this share takes it over instead.
+    let pending = remote.config.lock().unwrap().usb_pending.contains(&phone.serialno);
+    if enabled || pending {
+        {
+            let mut c = remote.config.lock().unwrap();
+            c.usb_pending.retain(|p| *p != phone.serialno);
+            if let Some(s) = c.share_mut(share) {
+                s.tcpip_by_us = true;
+            }
         }
         remote.save_quietly();
+    }
+    if enabled {
         remote.log(format!("remote: turned on adb tcpip on {} for sharing", phone.title()));
     }
     Ok((serial, port))
