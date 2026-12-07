@@ -218,13 +218,41 @@ function lcPackageOf(name) {
   return name ? name.split(":")[0] : null;
 }
 
+// Answers by process name, worked out once per name: a refilter asks for every line.
+let lcPkgCache = { want: null, pkgs: null, names: new Map() };
+
 function lcPkgMatch(l) {
   const want = lc.filter.pkg.trim();
   if (!want) return true;
   const name = lcProc(l);
   if (!name) return false;
-  if (name === want || name.startsWith(want + ":")) return true;
-  return !lc.packages.includes(want) && name.toLowerCase().includes(want.toLowerCase());
+  let c = lcPkgCache;
+  if (c.want !== want || c.pkgs !== lc.packages) {
+    const exact = lc.packages.includes(want);
+    c = lcPkgCache = { want, pkgs: lc.packages, exact, lower: want.toLowerCase(), names: new Map() };
+  }
+  let ok = c.names.get(name);
+  if (ok === undefined) {
+    ok = name === want || name.startsWith(want + ":") || (!c.exact && name.toLowerCase().includes(c.lower));
+    c.names.set(name, ok);
+  }
+  return ok;
+}
+
+/** Whether a line's app is known differently in `procs` than in lc.procs. */
+function lcProcsChanged(procs) {
+  const changed = new Map(); // stream id -> Set of pids
+  for (const p of procs) {
+    const before = lc.procs.get(p.id);
+    const pids = new Set();
+    for (const [pid, name] of p.list) if (before?.get(pid) !== name) pids.add(pid);
+    if (before) {
+      const now = new Set(p.list.map(([pid]) => pid));
+      for (const pid of before.keys()) if (!now.has(pid)) pids.add(pid);
+    }
+    if (pids.size) changed.set(p.id, pids);
+  }
+  return changed.size ? (l) => !!changed.get(l.d)?.has(l.p) : null;
 }
 
 /** Phone, level and app: lines failing these are never shown, in either mode. */
@@ -373,15 +401,24 @@ async function lcPoll() {
   let more = false;
   try {
     const chunk = await invoke("get_logcat", { from: lc.seen, procsVersion: lc.procsVersion });
+    // Lines already filtered whose app just became known (or changed) are
+    // filtered again; the process lists change every few seconds, mostly for
+    // processes with no lines here, and refiltering 100,000 lines isn't free.
+    let refilter = false;
     if (chunk.procs) {
+      const changed = (lc.filter.pkg || lc.q?.usesPkg) && lcProcsChanged(chunk.procs);
+      refilter = !!changed && lc.lines.some(changed);
+      const exact = lc.packages.includes(lc.filter.pkg);
       lc.procsVersion = chunk.procsVersion;
       for (const p of chunk.procs) lc.procs.set(p.id, new Map(p.list));
       lcUpdatePackages();
+      // A partly typed app name that became a whole one matches differently.
+      if (lc.filter.pkg && exact !== lc.packages.includes(lc.filter.pkg)) refilter = true;
     }
     lc.seen = chunk.first + chunk.lines.length;
     more = lc.seen < chunk.total;
     if (chunk.lines.length) lcAdd(chunk.lines);
-    if (chunk.procs && (lc.filter.pkg || lc.q?.usesPkg)) lcRefilter();
+    if (refilter) lcRefilter();
   } catch (err) {
     console.error(err);
   } finally {
