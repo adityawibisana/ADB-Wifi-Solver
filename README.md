@@ -94,7 +94,7 @@ Each phone starts with its last 500 lines, then follows new ones. Lines are list
 
   Quote values with spaces: `tag:"My Tag"`. With **.\*** on, the whole box is one regular expression, matched against the tag and the message. A broken expression is underlined in red and the last working filter stays in place. **?** shows the syntax.
 - **V D I W E F** sets the lowest level shown.
-- **App** shows only one app's processes, picked from the apps running on the ticked phones or typed. It keeps working when the app restarts with a new PID: adbqr watches ActivityManager's *Start proc* lines and reads each phone's process list every 5 seconds.
+- **App** shows only one app's processes, picked from the apps running on the ticked phones or typed. It keeps working when the app restarts with a new PID: adbqr watches ActivityManager's *Start proc* lines and reads each phone's process list as soon as streaming starts, whenever a line comes from a process it doesn't know yet, and every 5 seconds.
 - **Highlight** shows every line and marks the ones that match instead of hiding the rest; Enter and Shift+Enter in the box (or the arrows) go to the next and previous match. **Filter** shows only the matches; **Context** adds up to 10 lines before and after each one, from the same phone, dimmed.
 - **Right-click** a line to show only its tag, app or process, or to hide its tag.
 - **Saved filters** on the left keep the filter box, level and app under a name. *Crashes and ANRs* and *Errors only* are built in.
@@ -180,7 +180,7 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 
 Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs), with the mDNS client in [`src/mdns.rs`](src/mdns.rs), the ARP, gateway and port-scan helpers in [`src/net.rs`](src/net.rs), and the remembered phones in [`src/history.rs`](src/history.rs).
 
-The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page reads new lines a few times a second and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
+The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` when streaming starts, when a line's PID isn't known yet and every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page reads new lines a few times a second and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
 
 Remote debugging is in [`src/remote/`](src/remote): the relay client and settings, the end-to-end encryption ([`e2e.rs`](src/remote/e2e.rs): SPAKE2, then Noise `XXpsk3` to pair and `IK` for tunnels), the owner's side ([`share.rs`](src/remote/share.rs)), the developer's side ([`connect.rs`](src/remote/connect.rs)), the direct path over QUIC with UDP hole punching ([`direct.rs`](src/remote/direct.rs)) and the adbd stand-in that carries adb's device protocol to the owner's adb server ([`bridge.rs`](src/remote/bridge.rs)). The relay is its own crate in [`relay/`](relay), and what both sides share is in [`proto/`](proto).
 

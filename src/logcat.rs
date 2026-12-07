@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -26,6 +26,9 @@ const FIRST_LINES: &str = "500";
 /// Most lines handed to the window per read, so a flood doesn't stall it.
 const MAX_CHUNK: usize = 5_000;
 const PS_EVERY: Duration = Duration::from_secs(5);
+/// After a phone starts streaming or a line comes from an unknown process,
+/// the process list is read again this soon, so a burst of them is one read.
+const PS_SOON: Duration = Duration::from_millis(300);
 const RETRY: Duration = Duration::from_secs(1);
 /// A process map grown past this is replaced instead of added to.
 const MAX_PROCS: usize = 5_000;
@@ -85,6 +88,9 @@ struct Stream {
     last_keys: HashSet<u64>,
     /// While resuming: skip lines up to this time that were seen already.
     resume_from: Option<String>,
+    /// Pids of lines that weren't in `procs`, already asked about, so a process
+    /// that ended before it could be listed doesn't keep asking.
+    asked: HashSet<u32>,
 }
 
 #[derive(Default)]
@@ -98,6 +104,8 @@ pub struct Logcat {
     buf: Mutex<Buffer>,
     streams: Mutex<Vec<Stream>>,
     procs_version: AtomicU64,
+    /// Set to read the process lists now instead of at the next [`PS_EVERY`].
+    ps_now: (Mutex<bool>, Condvar),
     resolve: OnceLock<Resolve>,
     notify: OnceLock<Notify>,
 }
@@ -136,6 +144,7 @@ impl Logcat {
             buf: Mutex::default(),
             streams: Mutex::default(),
             procs_version: AtomicU64::new(1),
+            ps_now: (Mutex::new(false), Condvar::new()),
             resolve: OnceLock::new(),
             notify: OnceLock::new(),
         })
@@ -147,9 +156,31 @@ impl Logcat {
         let _ = self.notify.set(notify);
         let me = self.clone();
         thread::spawn(move || loop {
-            thread::sleep(PS_EVERY);
+            me.wait_for_ps();
             me.read_procs();
         });
+    }
+
+    /// Asks for the process lists to be read now: an app filter shows nothing
+    /// for a process until its name is known.
+    fn want_procs(&self) {
+        let (now, cv) = &self.ps_now;
+        *now.lock().unwrap() = true;
+        cv.notify_one();
+    }
+
+    fn wait_for_ps(&self) {
+        let (now, cv) = &self.ps_now;
+        let mut flag = now.lock().unwrap();
+        if !*flag {
+            flag = cv.wait_timeout(flag, PS_EVERY).unwrap().0;
+        }
+        let soon = std::mem::take(&mut *flag);
+        drop(flag);
+        if soon {
+            thread::sleep(PS_SOON);
+            *now.lock().unwrap() = false; // asked again while waiting: this read covers it
+        }
     }
 
     fn changed(&self) {
@@ -182,6 +213,7 @@ impl Logcat {
                         last_time: None,
                         last_keys: HashSet::new(),
                         resume_from: None,
+                        asked: HashSet::new(),
                     });
                     streams.last_mut().unwrap()
                 }
@@ -287,6 +319,7 @@ impl Logcat {
                 s.status = Status::Streaming;
             }
             self.changed();
+            self.want_procs();
 
             let errors = Arc::new(Mutex::new(String::new()));
             if let Some(mut pipe) = stderr {
@@ -393,7 +426,14 @@ impl Logcat {
                 self.procs_version.fetch_add(1, Ordering::Relaxed);
             }
         }
+        let unknown = line.pid != 0 && !s.procs.contains_key(&line.pid) && s.asked.insert(line.pid);
+        if s.asked.len() > MAX_PROCS {
+            s.asked.clear();
+        }
         drop(streams);
+        if unknown {
+            self.want_procs();
+        }
 
         let mut buf = self.buf.lock().unwrap();
         if buf.lines.len() >= MAX_LINES {
@@ -415,15 +455,25 @@ impl Logcat {
             .collect();
         for (id, serialno, old_ps) in targets {
             let Some((adb, serial)) = self.resolve(&serialno) else { continue };
-            let cmd = if old_ps { "ps" } else { "ps -A -o PID,NAME" };
-            let Ok(out) = adb.quiet().run(&["-s", &serial, "shell", cmd], Duration::from_secs(5)) else { continue };
-            let list = parse_ps(&out.text);
+            let adb = adb.quiet();
+            let ps = |old: bool| {
+                let cmd = if old { "ps" } else { "ps -A -o PID,NAME" };
+                adb.run(&["-s", &serial, "shell", cmd], Duration::from_secs(5)).map(|out| parse_ps(&out.text))
+            };
+            let Ok(mut list) = ps(old_ps) else { continue };
+            let mut old_ps = old_ps;
+            if list.len() < 5 {
+                // Listed next to nothing: try the other form right away.
+                old_ps = !old_ps;
+                let Ok(other) = ps(old_ps) else { continue };
+                list = other;
+            }
             let mut streams = self.streams.lock().unwrap();
             let s = &mut streams[id as usize];
             if list.len() < 5 {
-                s.old_ps = !old_ps; // try the other form next time
                 continue;
             }
+            s.old_ps = old_ps;
             if s.procs.len() + list.len() > MAX_PROCS {
                 s.procs.clear();
             }
