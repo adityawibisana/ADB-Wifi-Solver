@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.7.0 - 2026-12-08
+
+- Close gaps in remote sharing found in review (ca34a2b)
+- Filter Logcat by app as soon as a phone starts streaming (703cf2e)
+- Run the end-to-end test against a deployed relay too (b3ce310)
+- Point the relay docs at the image on Docker Hub (48a2cb9)
+- Let the relay image run from environment variables alone (8431383)
+- Explain when remote connections can't go direct (49f468d)
+- Connect the two PCs directly when possible, with the relay as fallback (d6c7d5f)
+- Notice dead relay links, back off adb connect, keep remote ports (b080b52)
+- Log remote access to remote-audit.log and document the Remote tab (dcae172)
+- Share phones without adb tcpip through an adbd stand-in (25a1663)
+- Open a remote phone's screen and keep tunnels alive through drops (d60d2a4)
+- Share a phone and connect to it through the relay (7bdb6bc)
+- Add relay settings and Test connection in a new Remote tab (cfa3a5d)
+- Add the remote relay server with access-key auth (37e6c16)
+
 ## v0.6.0 - 2026-11-29
 
 - Add a Logcat tab that streams several phones into one filtered view (31d3ad1)
