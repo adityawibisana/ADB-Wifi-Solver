@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.0 - 2026-12-29
+
+- Keep cleared Logcat lines from coming back (ec524fa)
+- Show full Logcat timestamps and make the Tag column resizable (7ab03cf)
+- Show Logcat lines as they arrive and fix scrolling with filters (ee2deb3)
+- Make the app start on macOS (92b86aa)
+
 ## v0.7.0 - 2026-12-08
 
 - Close gaps in remote sharing found in review (ca34a2b)
