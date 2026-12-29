@@ -11,6 +11,8 @@
 
 const LC_MAX = 100000;
 const LC_ROW = 20; // px, keep in step with .lc-row in style.css
+const LC_TAG = 140; // px, the Tag column until it is resized
+const LC_TAG_MIN = 60; // px, as in --lc-grid in style.css
 const LC_PACE = 33; // ms between reads while lines keep coming; the first one after a quiet spell shows at once
 const LC_PACE_HIDDEN = 250; // the same while the tab or window isn't visible
 const LC_LEVELS = ["V", "D", "I", "W", "E", "F"];
@@ -55,6 +57,7 @@ const lc = {
   watched: new Set(),
   labels: new Map(), // stream id -> { name, short }
   presets: [],
+  tagWidth: LC_TAG, // px
   saving: false,
   saved: null, // { ok, text, path }
   repaint: false,
@@ -70,6 +73,7 @@ function lcLoad() {
     const saved = JSON.parse(localStorage.getItem(LC_STORE) || "{}");
     if (saved.filter) Object.assign(lc.filter, saved.filter);
     if (Array.isArray(saved.presets)) lc.presets = saved.presets;
+    if (saved.tagWidth >= LC_TAG_MIN) lc.tagWidth = Number(saved.tagWidth);
     if (saved.follow === false) lc.follow = lc.tail = false;
     const tab = localStorage.getItem(LC_TAB_STORE);
     lc.tab = ["logcat", "remote"].includes(tab) ? tab : "devices";
@@ -78,7 +82,7 @@ function lcLoad() {
 
 function lcSave() {
   try {
-    localStorage.setItem(LC_STORE, JSON.stringify({ filter: lc.filter, presets: lc.presets, follow: lc.follow }));
+    localStorage.setItem(LC_STORE, JSON.stringify({ filter: lc.filter, presets: lc.presets, follow: lc.follow, tagWidth: lc.tagWidth }));
   } catch (_) {}
 }
 
@@ -583,7 +587,7 @@ function lcPaint() {
   if (lc.tab !== "logcat") return;
   const list = $("lc-list");
   const multi = lc.watched.size > 1 || new Set(lc.view.slice(-200).map((n) => lcLine(n).d)).size > 1;
-  list.classList.toggle("multi", multi);
+  list.closest(".lc-main").classList.toggle("multi", multi);
   const first = Math.max(0, Math.floor(list.scrollTop / LC_ROW) - 4);
   const last = Math.min(lc.view.length, Math.ceil((list.scrollTop + list.clientHeight) / LC_ROW) + 4);
   const mark = lc.q?.mark;
@@ -604,7 +608,7 @@ function lcPaint() {
       `<span class="c-time" title="${l.w}">${l.w.slice(6)}</span>` +
       `<span class="c-pid">${l.p || ""}</span><span class="c-tid">${l.t || ""}</span>` +
       `<span class="c-lv">${l.l === "?" ? "" : l.l}</span>` +
-      `<span class="c-tag">${lcMark(l.g, mark)}</span>` +
+      `<span class="c-tag" title="${esc(l.g)}">${lcMark(l.g, mark)}</span>` +
       `<span class="c-msg">${lcMark(l.m, mark)}</span></div>`;
   }
   const rows = $("lc-rows");
@@ -1108,6 +1112,65 @@ $("lc-rows").addEventListener("contextmenu", (e) => {
   lcShowMenu(e.clientX, e.clientY, n);
 });
 
+// ---------- Tag column width ----------
+
+/** Sets the width asked for; --lc-grid in style.css narrows it while the window is too small. */
+function lcSetTagWidth(px) {
+  lc.tagWidth = Math.max(LC_TAG_MIN, Math.round(px));
+  $("lc-cols").closest(".lc-main").style.setProperty("--lc-tag", `${lc.tagWidth}px`);
+}
+
+/** The width on screen, which can be less than lc.tagWidth. */
+const lcTagShown = () => $("lc-grip").parentElement.getBoundingClientRect().width;
+
+$("lc-grip").addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  const grip = e.currentTarget;
+  const from = lcTagShown() - e.clientX;
+  let moved = false;
+  const move = (ev) => {
+    if (!moved && ev.clientX === e.clientX) return;
+    moved = true;
+    lcSetTagWidth(from + ev.clientX);
+  };
+  const end = () => {
+    grip.removeEventListener("pointermove", move);
+    grip.classList.remove("on");
+    if (!moved) return;
+    lcSetTagWidth(lcTagShown()); // dragged past the limit: keep what it came to
+    lcSave();
+  };
+  e.preventDefault();
+  grip.setPointerCapture(e.pointerId);
+  grip.classList.add("on");
+  grip.addEventListener("pointermove", move);
+  grip.addEventListener("lostpointercapture", end, { once: true }); // also after a cancel
+});
+
+$("lc-grip").addEventListener("dblclick", () => {
+  const view = $("lc-list").getBoundingClientRect();
+  const range = document.createRange();
+  let widest = 0;
+  for (const tag of $("lc-rows").querySelectorAll(".c-tag")) {
+    const row = tag.parentElement.getBoundingClientRect();
+    if (row.bottom <= view.top || row.top >= view.bottom) continue;
+    range.selectNodeContents(tag);
+    widest = Math.max(widest, range.getBoundingClientRect().width);
+  }
+  if (!widest) return;
+  lcSetTagWidth(Math.ceil(widest) + 1);
+  lcSave();
+});
+
+$("lc-grip").addEventListener("keydown", (e) => {
+  const step = { ArrowLeft: -10, ArrowRight: 10 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  lcSetTagWidth(lcTagShown() + step);
+  lcSetTagWidth(lcTagShown());
+  lcSave();
+});
+
 $("lc-marks").addEventListener("click", (e) => {
   if (!lc.view.length) return;
   const frac = e.offsetY / $("lc-marks").clientHeight;
@@ -1352,6 +1415,7 @@ window.addEventListener("blur", lcHideMenu);
 // ---------- start ----------
 
 lcLoad();
+lcSetTagWidth(lc.tagWidth);
 lc.minRank = LC_RANK[lc.filter.level] ?? 0;
 try {
   lc.q = lcCompile(lc.filter.text, lc.filter.regex, lc.filter.cs);

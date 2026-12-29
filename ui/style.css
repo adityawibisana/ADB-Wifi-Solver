@@ -723,7 +723,20 @@ details.fw-step > :not(summary) { margin-top: 10px; }
 .lc-preset-new input { flex: 1; min-width: 0; height: 28px; }
 #lc-presets > .link-btn { margin-top: 2px; }
 
-.lc-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.lc-main {
+  /* The columns of the header and the rows. In ch, so times and IDs fit in whatever mono font there is.
+     The tag's width comes from logcat.js; cqw keeps room for the message, the same in header and rows. */
+  --lc-dev: 0px;
+  --lc-grid: var(--lc-dev) calc(12ch + 2px) calc(5ch + 2px) calc(5ch + 2px) 18px
+    min(var(--lc-tag, 140px), max(60px, 100cqw - 460px)) minmax(0, 1fr);
+  container-type: inline-size;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.lc-main.multi { --lc-dev: 76px; }
 
 .lc-toolbar {
   display: flex;
@@ -813,6 +826,29 @@ details.fw-step > :not(summary) { margin-top: 10px; }
 .lc-levels .lv-F { color: var(--lv-f); }
 .btn.on { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
 
+/* Lines up with .lc-row: same font, gap, padding and border. */
+.lc-cols {
+  flex: none;
+  display: grid;
+  grid-template-columns: var(--lc-grid);
+  column-gap: 8px;
+  padding: 0 10px 0 9px;
+  border-left: 3px solid transparent;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font: 12px/22px var(--mono);
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+.lc-cols > span { color: inherit; }
+.lc-main:not(.multi) .lc-cols .c-dev { visibility: hidden; overflow: hidden; }
+.lc-col-tag { position: relative; }
+.lc-grip { position: absolute; top: 0; bottom: 0; right: -9px; width: 11px; cursor: col-resize; touch-action: none; outline: none; }
+.lc-grip::after { content: ""; position: absolute; top: 4px; bottom: 4px; left: 5px; width: 1px; background: var(--faint); }
+.lc-grip:hover::after, .lc-grip:focus-visible::after, .lc-grip.on::after { top: 0; bottom: 0; width: 2px; background: var(--accent); }
+
 .lc-list-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
 .lc-list {
   position: relative;
@@ -830,7 +866,7 @@ details.fw-step > :not(summary) { margin-top: 10px; }
 
 .lc-row {
   display: grid;
-  grid-template-columns: 0 88px 38px 38px 18px minmax(60px, 140px) minmax(0, 1fr);
+  grid-template-columns: var(--lc-grid);
   column-gap: 8px;
   height: 20px;
   padding: 0 10px 0 9px;
@@ -839,8 +875,8 @@ details.fw-step > :not(summary) { margin-top: 10px; }
   cursor: default;
 }
 .lc-row .c-dev { visibility: hidden; }
-.lc-list.multi .lc-row { grid-template-columns: 76px 88px 38px 38px 18px minmax(60px, 140px) minmax(0, 1fr); border-left-color: var(--dev); }
-.lc-list.multi .lc-row .c-dev { visibility: visible; }
+.lc-main.multi .lc-row { border-left-color: var(--dev); }
+.lc-main.multi .lc-row .c-dev { visibility: visible; }
 .lc-row > span { overflow: hidden; text-overflow: ellipsis; }
 .lc-row:hover { background: var(--surface-2); }
 .lc-row.hit { background: var(--row-hit); }
