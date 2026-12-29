@@ -109,7 +109,9 @@
         <label class="field check" title="Keep the newest line in view. Scrolling up holds the list still until you go back to the end.">
           <input id="lc-follow" type="checkbox" checked> Jump to bottom</label>
         <button class="btn small" data-lc="pause" id="lc-pause" title="Stop the view from changing. Lines keep arriving and show up when you resume.">Pause</button>
-        <button class="btn small" data-lc="clear" title="Clear the view. The phones keep streaming.">Clear</button>
+        <button class="btn small" data-lc="clear" title="Remove all lines so far. The phones keep streaming.">Clear</button>
+        <label class="field check" title="Clear also erases the log on every ticked phone (adb logcat -c), so Android Studio and other tools lose those lines too. This can't be undone.">
+          <input id="lc-erase" type="checkbox" checked> Clear on phone too</label>
         <button class="btn small" data-lc="copy" id="lc-copy" title="Copy the selected lines, or every line shown">Copy</button>
         <button class="btn small" data-lc="save" title="Save the lines shown to a .txt file in Downloads">Save</button>
       </div>

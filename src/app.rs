@@ -133,6 +133,9 @@ impl Shared {
         self.log(format!("startup: window created ({} ms)", crate::ms_since_launch()));
         self.load_history();
         self.load_remote();
+        if let Ok(dir) = self.handle.path().app_config_dir() {
+            self.logcat.load(&dir.join("logcat.json"));
+        }
         self.remote.start(self.clone());
         spawn_emitter(self.clone());
         spawn_device_poller(self.clone());
@@ -1115,6 +1118,38 @@ pub async fn get_logcat(shared: S<'_>, from: u64, procs_version: u64) -> Result<
     tauri::async_runtime::spawn_blocking(move || logcat.read_wait(from, procs_version, Duration::from_secs(1)))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Forgets every logcat line so far, for good. Returns the `from` to go on
+/// reading at with [`get_logcat`].
+#[tauri::command]
+pub fn clear_logcat(shared: S) -> u64 {
+    let (total, saved) = shared.logcat.clear();
+    if let Err(e) = saved {
+        shared.log(format!("logcat: could not save what was cleared, so it may show again after a restart: {e}"));
+    }
+    total
+}
+
+/// Erases the logs kept on the phones being streamed (`adb logcat -c`), for
+/// every tool that reads them.
+#[tauri::command]
+pub async fn erase_logcat(shared: S<'_>) -> Result<(), String> {
+    let shared = shared.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let failed = shared.logcat.erase();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let history = shared.history.lock().unwrap();
+        let failed = failed.into_iter().map(|(serialno, why)| {
+            let name = history.get(&serialno).and_then(|k| k.name.clone().or_else(|| k.model.clone()));
+            format!("{}: {why}", name.unwrap_or(serialno))
+        });
+        Err(format!("Not cleared on the phone. {}", failed.collect::<Vec<_>>().join("; ")))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Writes logcat text to a file in the Downloads folder and returns its path.

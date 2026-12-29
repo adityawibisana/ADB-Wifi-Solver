@@ -12,15 +12,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Lines kept for the window. It keeps as many itself, so this only has to
 /// cover what arrives while it isn't reading, like while a menu is open.
-const MAX_LINES: usize = 100_000;
+const MAX_LINES: usize = 20_000;
 /// Lines from before the phone was ticked to start with.
 const FIRST_LINES: &str = "500";
 /// Most lines handed to the window per read, so a flood doesn't stall it.
@@ -32,6 +33,14 @@ const PS_SOON: Duration = Duration::from_millis(300);
 const RETRY: Duration = Duration::from_secs(1);
 /// A process map grown past this is replaced instead of added to.
 const MAX_PROCS: usize = 5_000;
+/// Prints the phone's clock and time zone; see [`parse_clock`].
+const DATE: &str = "date '+%s.%N %z' 2>/dev/null";
+/// First Android version (8.0) whose logcat surely knows `-v year -v zone`.
+const YEAR_ZONE_SDK: u32 = 26;
+/// How far (ms) a phone's clock may be behind a cutoff before it counts as set back.
+const CLOCK_SLACK: i64 = 10_000;
+/// How long to wait for a phone to answer a short command.
+const ANSWER: Duration = Duration::from_secs(5);
 
 /// One logcat line. Field names are one letter: there can be a lot of them.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -42,6 +51,9 @@ pub struct Line {
     /// `MM-DD hh:mm:ss.mmm` as the phone printed it.
     #[serde(rename = "w")]
     pub time: String,
+    /// The same in ms since 1970 UTC, if the phone printed the year and zone.
+    #[serde(skip)]
+    at: Option<i64>,
     #[serde(rename = "p")]
     pub pid: u32,
     #[serde(rename = "t")]
@@ -82,15 +94,103 @@ struct Stream {
     procs: HashMap<u32, String>,
     /// `ps -A -o PID,NAME` listed next to nothing: an old phone, use plain `ps`.
     old_ps: bool,
-    /// Time of the last line, to resume from after a reconnect.
-    last_time: Option<String>,
+    /// Time of the last line, in ms since 1970 UTC and as printed, to resume from after a reconnect.
+    last: Option<(i64, String)>,
     /// Hashes of the lines with that time, so resuming doesn't repeat them.
     last_keys: HashSet<u64>,
     /// While resuming: skip lines up to this time that were seen already.
-    resume_from: Option<String>,
+    resume_from: Option<i64>,
     /// Pids of lines that weren't in `procs`, already asked about, so a process
     /// that ended before it could be listed doesn't keep asking.
     asked: HashSet<u32>,
+    /// The phone's clock when Clear was last pressed; lines up to then are
+    /// dropped. All clocks here are ms since 1970 UTC, by the phone's clock.
+    cutoff: Option<i64>,
+    /// The phone's clock when last read, and this PC's just before that.
+    /// Not an `Instant`: those can stop while the PC sleeps.
+    clock: Option<(i64, SystemTime)>,
+    /// The phone's time zone, in ms ahead of UTC.
+    zone: i64,
+    /// Its logcat can print the year and zone.
+    year_zone: bool,
+    /// Clear was pressed then, and `cutoff` is an estimate until the clock is read again.
+    cleared_at: Option<SystemTime>,
+    /// Bumped by every Clear.
+    clears: u64,
+    /// Lines that arrived after Clear, held until `cutoff` is sure.
+    held: Option<Vec<Line>>,
+}
+
+impl Stream {
+    fn new(id: u16, serialno: &str, cutoff: Option<i64>) -> Stream {
+        Stream {
+            id,
+            serialno: serialno.to_string(),
+            watched: false,
+            generation: 0,
+            status: Status::Stopped,
+            child: None,
+            procs: HashMap::new(),
+            old_ps: false,
+            last: None,
+            last_keys: HashSet::new(),
+            resume_from: None,
+            asked: HashSet::new(),
+            cutoff,
+            clock: None,
+            zone: 0,
+            year_zone: false,
+            cleared_at: None,
+            clears: 0,
+            held: None,
+        }
+    }
+
+    /// What the phone's clock says at `at`, going by when it was last read.
+    fn now(&self, at: SystemTime) -> Option<i64> {
+        self.clock.map(|(ms, read)| ms + ms_between(read, at))
+    }
+
+    /// Drops everything the phone logged up to `at`.
+    fn clear(&mut self, at: SystemTime) {
+        let now = self.now(at);
+        // A last line from well after now is from before the phone's clock was set back.
+        let last = self.last.as_ref().map(|l| l.0).filter(|l| now.is_none_or(|n| *l <= n + CLOCK_SLACK));
+        self.cutoff = now.max(last).or(self.cutoff);
+        self.cleared_at = Some(at);
+        self.clears += 1;
+        // Not connected: the clock is read before its next line anyway.
+        self.held = (self.watched && self.status == Status::Streaming).then(Vec::new);
+    }
+
+    /// Notes the phone's clock and zone, read just after `at`.
+    fn set_clock(&mut self, (ms, zone): (i64, i64), at: SystemTime) {
+        if self.clock.is_some_and(|(_, read)| read > at) {
+            return; // a slower answer to an earlier question
+        }
+        self.clock = Some((ms, at));
+        self.zone = zone;
+        if let Some(cleared) = self.cleared_at.filter(|c| *c <= at) {
+            // The clock may have been changed since the reading `clear` went by.
+            self.cutoff = Some(ms - ms_between(cleared, at));
+            self.cleared_at = None;
+        }
+        // Set back past the cutoff, which would now hide new lines.
+        self.cutoff = self.cutoff.filter(|c| *c <= ms + CLOCK_SLACK);
+    }
+
+    /// When the phone logged a line, in ms since 1970 UTC.
+    fn time_of(&self, line: &Line) -> Option<i64> {
+        line.at.or_else(|| {
+            let at = SystemTime::now();
+            let near = self.now(at).unwrap_or_else(|| ms_between(UNIX_EPOCH, at));
+            Some(line_ms(&line.time, near + self.zone)? - self.zone)
+        })
+    }
+
+    fn is_cleared(&self, at: Option<i64>) -> bool {
+        self.cutoff.zip(at).is_some_and(|(c, t)| t <= c)
+    }
 }
 
 #[derive(Default)]
@@ -98,6 +198,67 @@ struct Buffer {
     lines: VecDeque<Line>,
     /// Number of lines ever added, so the window can fetch only new ones.
     total: u64,
+}
+
+impl Buffer {
+    fn push(&mut self, line: Line) {
+        if self.lines.len() >= MAX_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+        self.total += 1;
+    }
+}
+
+/// Each phone's [`Stream::cutoff`] by serial number, kept in a file so
+/// cleared lines don't come back after a restart either.
+#[derive(Default)]
+struct Cutoffs {
+    path: Option<PathBuf>,
+    /// What this copy of the app last read from or wrote to the file.
+    known: HashMap<String, i64>,
+}
+
+impl Cutoffs {
+    fn read(&self) -> HashMap<String, i64> {
+        let text = self.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+        text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Writes the cutoffs that changed. Others in the file are left alone:
+    /// another copy of the app may have written them.
+    fn save(&mut self, streams: &[Stream]) -> Result<(), String> {
+        let changed: Vec<&Stream> = streams.iter().filter(|s| self.known.get(&s.serialno) != s.cutoff.as_ref()).collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            // Unlocked when dropped. Some network drives can't lock: go on without.
+            let lock = std::fs::File::create(path.with_extension("lock")).map_err(|e| e.to_string())?;
+            let _ = lock.lock();
+            let mut all = self.read();
+            set_cutoffs(&mut all, &changed);
+            // To a temporary file first, so a crash can't leave half a file.
+            let tmp = path.with_extension("json.tmp");
+            let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+            std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        }
+        set_cutoffs(&mut self.known, &changed);
+        Ok(())
+    }
+}
+
+fn set_cutoffs(map: &mut HashMap<String, i64>, streams: &[&Stream]) {
+    for s in streams {
+        match s.cutoff {
+            Some(c) => map.insert(s.serialno.clone(), c),
+            None => map.remove(&s.serialno),
+        };
+    }
 }
 
 pub struct Logcat {
@@ -110,6 +271,8 @@ pub struct Logcat {
     ps_now: (Mutex<bool>, Condvar),
     resolve: OnceLock<Resolve>,
     notify: OnceLock<Notify>,
+    /// Locked after `streams`.
+    cutoffs: Mutex<Cutoffs>,
 }
 
 /// A phone's stream as the window sees it.
@@ -150,7 +313,98 @@ impl Logcat {
             ps_now: (Mutex::new(false), Condvar::new()),
             resolve: OnceLock::new(),
             notify: OnceLock::new(),
+            cutoffs: Mutex::default(),
         })
+    }
+
+    /// Sets the file that remembers what Clear removed. Call before [`watch`](Self::watch).
+    pub fn load(&self, path: &Path) {
+        self.cutoffs.lock().unwrap().path = Some(path.to_path_buf());
+    }
+
+    /// Forgets every line so far, and drops any the phones logged before now
+    /// that arrive later. Returns the number of lines ever added, to
+    /// [`read`](Self::read) on from, and whether the cutoffs could be saved.
+    pub fn clear(self: &Arc<Self>) -> (u64, Result<(), String>) {
+        let now = SystemTime::now();
+        // Held throughout, so `ingest` can't add a line it checked before this.
+        let mut streams = self.streams.lock().unwrap();
+        for s in streams.iter_mut() {
+            s.clear(now);
+            if s.held.is_some() {
+                let (me, id, serialno, clears) = (self.clone(), s.id, s.serialno.clone(), s.clears);
+                thread::spawn(move || me.confirm_clear(id, &serialno, clears));
+            }
+        }
+        let saved = self.cutoffs.lock().unwrap().save(&streams);
+        let mut buf = self.buf.lock().unwrap();
+        buf.lines.clear();
+        (buf.total, saved)
+    }
+
+    /// Reads the phone's clock again to make its cutoff exact, then lets
+    /// through the new lines held meanwhile.
+    fn confirm_clear(&self, id: u16, serialno: &str, clears: u64) {
+        if let Some((adb, serial)) = self.resolve(serialno) {
+            self.read_clock(id, &adb, &serial);
+        }
+        let mut streams = self.streams.lock().unwrap();
+        let s = &mut streams[id as usize];
+        if s.clears != clears {
+            return; // cleared again: that one's thread does it
+        }
+        let held = s.held.take().unwrap_or_default();
+        let mut buf = self.buf.lock().unwrap();
+        for line in held {
+            if !s.is_cleared(line.at) {
+                buf.push(line);
+            }
+        }
+        drop(buf);
+        self.news.notify_all();
+    }
+
+    /// Erases the logs kept on the phones being streamed, for every tool that
+    /// reads them. Returns the serial numbers of those that failed, and why.
+    pub fn erase(&self) -> Vec<(String, String)> {
+        let phones: Vec<String> = self.streams.lock().unwrap().iter().filter(|s| s.watched).map(|s| s.serialno.clone()).collect();
+        let erase = |serialno: &str| {
+            let (adb, serial) = self.resolve(serialno).ok_or("not connected")?;
+            let out = adb.run(&["-s", &serial, "logcat", "-c"], ANSWER * 2)?;
+            let text = out.text.trim();
+            // Some phones report a buffer they couldn't clear and still succeed.
+            if out.success && !text.contains("failed to clear") {
+                return Ok(());
+            }
+            Err(if text.is_empty() { "adb logcat -c failed".to_string() } else { text.to_string() })
+        };
+        thread::scope(|scope| {
+            let running: Vec<_> = phones.iter().map(|p| (p, scope.spawn(|| erase(p)))).collect();
+            running
+                .into_iter()
+                .filter_map(|(p, t)| t.join().unwrap_or_else(|_| Err("adb logcat -c failed".into())).err().map(|e| (p.clone(), e)))
+                .collect()
+        })
+    }
+
+    /// Reads the phone's clock, zone and Android version.
+    fn read_clock(&self, id: u16, adb: &Adb, serial: &str) {
+        let at = SystemTime::now();
+        let cmd = format!("{DATE}; getprop ro.build.version.sdk");
+        let Ok(out) = adb.quiet().run(&["-s", serial, "shell", &cmd], ANSWER) else { return };
+        if let Some(sdk) = out.text.lines().find_map(|l| l.trim().parse::<u32>().ok()) {
+            self.streams.lock().unwrap()[id as usize].year_zone = sdk >= YEAR_ZONE_SDK;
+        }
+        if let Some(clock) = out.text.lines().find_map(parse_clock) {
+            self.set_clock(id, clock, at);
+        }
+    }
+
+    fn set_clock(&self, id: u16, clock: (i64, i64), at: SystemTime) {
+        let mut streams = self.streams.lock().unwrap();
+        streams[id as usize].set_clock(clock, at);
+        // If it fails, the next reading tries again.
+        let _ = self.cutoffs.lock().unwrap().save(&streams);
     }
 
     /// Hooks it up to the device list and starts reading process lists.
@@ -204,20 +458,10 @@ impl Logcat {
                 Some(i) => &mut streams[i],
                 None => {
                     let id = streams.len() as u16;
-                    streams.push(Stream {
-                        id,
-                        serialno: serialno.to_string(),
-                        watched: false,
-                        generation: 0,
-                        status: Status::Stopped,
-                        child: None,
-                        procs: HashMap::new(),
-                        old_ps: false,
-                        last_time: None,
-                        last_keys: HashSet::new(),
-                        resume_from: None,
-                        asked: HashSet::new(),
-                    });
+                    let mut cutoffs = self.cutoffs.lock().unwrap();
+                    let cutoff = cutoffs.read().get(serialno).copied();
+                    cutoffs.known.extend(cutoff.map(|c| (serialno.to_string(), c)));
+                    streams.push(Stream::new(id, serialno, cutoff));
                     streams.last_mut().unwrap()
                 }
             };
@@ -309,22 +553,38 @@ impl Logcat {
     /// whenever it ends, as long as the phone is connected.
     fn run(self: Arc<Self>, id: u16, generation: u64) {
         loop {
-            let (serialno, since) = {
+            let serialno = {
                 let mut streams = self.streams.lock().unwrap();
                 let s = &mut streams[id as usize];
                 if s.generation != generation {
                     return;
                 }
-                s.resume_from = s.last_time.clone();
-                (s.serialno.clone(), s.last_time.clone())
+                s.resume_from = s.last.as_ref().map(|l| l.0);
+                s.serialno.clone()
             };
             let Some((adb, serial)) = self.resolve(&serialno) else {
                 self.set_status(id, generation, Status::Waiting);
                 thread::sleep(RETRY);
                 continue;
             };
-            let since = since.unwrap_or_else(|| FIRST_LINES.to_string());
-            let mut child = match adb.spawn(&["-s", &serial, "logcat", "-v", "threadtime", "-T", &since]) {
+            // Before any line: a cutoff may no longer fit the phone's clock.
+            self.read_clock(id, &adb, &serial);
+            let (since, year_zone) = {
+                let streams = self.streams.lock().unwrap();
+                let s = &streams[id as usize];
+                let since = match &s.last {
+                    Some((ms, _)) if s.year_zone => format!("{}.{:03}", ms.div_euclid(1000), ms.rem_euclid(1000)),
+                    Some((_, printed)) => printed.clone(),
+                    None => FIRST_LINES.to_string(),
+                };
+                (since, s.year_zone)
+            };
+            let mut args = vec!["-s", &serial, "logcat", "-v", "threadtime"];
+            if year_zone {
+                args.extend(["-v", "year", "-v", "zone"]);
+            }
+            args.extend(["-T", &since]);
+            let mut child = match adb.spawn(&args) {
                 Ok(c) => c,
                 Err(e) => {
                     self.set_status(id, generation, Status::Error(e));
@@ -414,14 +674,15 @@ impl Logcat {
         if s.generation != generation {
             return;
         }
-        let line = match parse_line(raw) {
+        let mut line = match parse_line(raw) {
             Some(mut l) => {
                 l.dev = id;
                 l
             }
             None => Line {
                 dev: id,
-                time: s.last_time.clone().unwrap_or_default(),
+                time: s.last.as_ref().map(|l| l.1.clone()).unwrap_or_default(),
+                at: s.last.as_ref().map(|l| l.0),
                 pid: 0,
                 tid: 0,
                 level: '?',
@@ -430,21 +691,25 @@ impl Logcat {
             },
         };
         let key = {
+            // Without the time as printed, which changes with the phone's zone.
             let mut h = DefaultHasher::new();
-            raw.hash(&mut h);
+            (line.pid, line.tid, line.level, &line.tag, &line.msg).hash(&mut h);
             h.finish()
         };
-        if let Some(from) = &s.resume_from {
-            if line.time < *from || (line.time == *from && s.last_keys.contains(&key)) {
+        line.at = s.time_of(&line);
+        if let (Some(from), Some(at)) = (s.resume_from, line.at) {
+            if at < from || (at == from && s.last_keys.contains(&key)) {
                 return; // sent before the reconnect
             }
-            if line.time > *from {
+            if at > from {
                 s.resume_from = None;
             }
         }
-        if s.last_time.as_deref() != Some(line.time.as_str()) {
-            s.last_time = Some(line.time.clone());
-            s.last_keys.clear();
+        if let Some(at) = line.at {
+            if s.last.as_ref().map(|l| l.0) != Some(at) {
+                s.last = Some((at, line.time.clone()));
+                s.last_keys.clear();
+            }
         }
         s.last_keys.insert(key);
         let mut started = false;
@@ -454,11 +719,17 @@ impl Logcat {
                 started = true;
             }
         }
+        // Checked after the above: a dropped line still tells where to resume and which app a PID is.
+        if s.is_cleared(line.at) {
+            if started {
+                self.procs_changed();
+            }
+            return;
+        }
         let unknown = line.pid != 0 && !s.procs.contains_key(&line.pid) && s.asked.insert(line.pid);
         if s.asked.len() > MAX_PROCS {
             s.asked.clear();
         }
-        drop(streams);
         if started {
             self.procs_changed();
         }
@@ -466,13 +737,12 @@ impl Logcat {
             self.want_procs();
         }
 
-        let mut buf = self.buf.lock().unwrap();
-        if buf.lines.len() >= MAX_LINES {
-            buf.lines.pop_front();
+        if let Some(held) = &mut s.held {
+            held.push(line);
+            return;
         }
-        buf.lines.push_back(line);
-        buf.total += 1;
-        drop(buf);
+        // `streams` is still locked, so `clear` can't come between the check above and this.
+        self.buf.lock().unwrap().push(line);
         self.news.notify_all();
     }
 
@@ -491,7 +761,17 @@ impl Logcat {
             let adb = adb.quiet();
             let ps = |old: bool| {
                 let cmd = if old { "ps" } else { "ps -A -o PID,NAME" };
-                adb.run(&["-s", &serial, "shell", cmd], Duration::from_secs(5)).map(|out| parse_ps(&out.text))
+                let at = SystemTime::now();
+                let out = adb.run(&["-s", &serial, "shell", &format!("{DATE}; {cmd}")], Duration::from_secs(5))?;
+                // The clock is on the first line, if the phone could print it.
+                let (first, rest) = out.text.split_once('\n').unwrap_or((&out.text, ""));
+                Ok::<_, String>(match parse_clock(first) {
+                    Some(clock) => {
+                        self.set_clock(id, clock, at);
+                        parse_ps(rest)
+                    }
+                    None => parse_ps(&out.text),
+                })
             };
             let Ok(mut list) = ps(old_ps) else { continue };
             let mut old_ps = old_ps;
@@ -528,6 +808,55 @@ impl Logcat {
     }
 }
 
+/// Ms from `a` to `b`; 0 if `b` is earlier.
+fn ms_between(a: SystemTime, b: SystemTime) -> i64 {
+    b.duration_since(a).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Days from 1970-01-01 to a date.
+fn days(year: i64, month: i64, day: i64) -> i64 {
+    // Years counted from March, so a leap day comes last.
+    let y = if month <= 2 { year - 1 } else { year };
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + of_year - 719_468
+}
+
+/// Month, day and ms of the day from `MM-DD hh:mm:ss`, which may be followed
+/// by `.` and a fraction. Without one it's the end of that second.
+fn parse_time(s: &str) -> Option<(i64, i64, i64)> {
+    let num = |from: usize| s.get(from..from + 2)?.parse::<i64>().ok();
+    let ms = s.get(15..18).and_then(|f| f.parse::<i64>().ok()).unwrap_or(999);
+    Some((num(0)?, num(3)?, ((num(6)? * 60 + num(9)?) * 60 + num(12)?) * 1000 + ms))
+}
+
+/// A time zone like `+0700`, in ms ahead of UTC.
+fn parse_zone(s: &str) -> Option<i64> {
+    let sign = match s.get(..1)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let num = |from: usize| s.get(from..from + 2)?.parse::<i64>().ok();
+    Some(sign * (num(1)? * 60 + num(3)?) * 60_000)
+}
+
+/// What [`DATE`] printed, like `1798539710.043358937 +0700`: the phone's clock
+/// in ms since 1970 UTC, and its zone in ms ahead of that. Old phones don't
+/// know `%N`; then it's the end of that second.
+fn parse_clock(s: &str) -> Option<(i64, i64)> {
+    let (clock, zone) = s.trim().split_once(' ')?;
+    let (secs, fraction) = clock.split_once('.')?;
+    let ms = fraction.get(..3).and_then(|f| f.parse::<i64>().ok()).unwrap_or(999);
+    Some((secs.parse::<i64>().ok()? * 1000 + ms, parse_zone(zone)?))
+}
+
+/// A logcat time without a year, in ms since 1970 local time, in the year that puts it closest to `near`.
+fn line_ms(time: &str, near: i64) -> Option<i64> {
+    let (month, day, ms) = parse_time(time)?;
+    let year = 1970 + near.div_euclid(31_556_952_000);
+    (year - 1..=year + 1).map(|y| days(y, month, day) * 86_400_000 + ms).min_by_key(|t| (t - near).abs())
+}
+
 /// Splits off the first whitespace-separated word.
 fn word(s: &str) -> Option<(&str, &str)> {
     let s = s.trim_start();
@@ -536,8 +865,17 @@ fn word(s: &str) -> Option<(&str, &str)> {
 }
 
 /// Parses a `logcat -v threadtime` line:
-/// `11-29 14:24:01.123  1234  1250 I ActivityManager: Start proc ...`.
+/// `11-29 14:24:01.123  1234  1250 I ActivityManager: Start proc ...`,
+/// or one with `-v year -v zone`: `2026-11-29 14:24:01.123 +0700  1234 ...`.
 pub fn parse_line(raw: &str) -> Option<Line> {
+    if raw.as_bytes().get(4) == Some(&b'-') {
+        let year = raw.get(..4)?.parse().ok()?;
+        let time = raw.get(5..23)?;
+        let (zone, rest) = word(raw.get(23..)?)?;
+        let (month, day, ms) = parse_time(time)?;
+        let at = days(year, month, day) * 86_400_000 + ms - parse_zone(zone)?;
+        return Some(Line { at: Some(at), ..parse_line(&format!("{time}{rest}"))? });
+    }
     let time = raw.get(..18)?;
     let b = time.as_bytes();
     if b[2] != b'-' || b[5] != b' ' || b[8] != b':' || b[11] != b':' || b[14] != b'.' {
@@ -560,6 +898,7 @@ pub fn parse_line(raw: &str) -> Option<Line> {
     Some(Line {
         dev: 0,
         time: time.to_string(),
+        at: None,
         pid: pid.parse().ok()?,
         tid: tid.parse().ok()?,
         level: if level == 'A' { 'F' } else { level },
@@ -601,20 +940,187 @@ mod tests {
     fn streaming() -> Arc<Logcat> {
         let l = Logcat::new();
         l.streams.lock().unwrap().push(Stream {
-            id: 0,
-            serialno: "test".into(),
             watched: true,
             generation: 1,
             status: Status::Streaming,
-            child: None,
-            procs: HashMap::new(),
-            old_ps: false,
-            last_time: None,
-            last_keys: HashSet::new(),
-            resume_from: None,
-            asked: HashSet::new(),
+            ..Stream::new(0, "test", None)
         });
         l
+    }
+
+    /// The lines there are, once those held after a Clear are through.
+    fn messages(l: &Logcat) -> Vec<String> {
+        while l.streams.lock().unwrap()[0].held.is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        l.read(0, 1).lines.into_iter().map(|l| l.msg).collect()
+    }
+
+    /// A time like `2026-01-02 03:04:05.006 +0700`, as [`parse_clock`] returns it.
+    fn clock(s: &str) -> (i64, i64) {
+        let at = parse_line(&format!("{s} 1 1 I T: m")).unwrap().at.unwrap();
+        (at, parse_zone(&s[24..]).unwrap())
+    }
+
+    #[test]
+    fn clear_drops_buffered_and_late_lines() {
+        let l = streaming();
+        l.set_clock(0, clock("2026-01-02 03:04:10.000 +0700"), SystemTime::now());
+        l.ingest(0, 1, "2026-01-02 03:04:05.006 +0700 10 11 E Tag: shown");
+        let (total, saved) = l.clear();
+        saved.unwrap();
+        assert_eq!(total, 1);
+        assert!(messages(&l).is_empty(), "gone even when read from the start");
+        l.ingest(0, 1, "2026-01-02 03:04:09.000 +0700 10 11 E Tag: logged before, arrived after");
+        l.ingest(0, 1, "a line without a time, after a dropped one");
+        l.ingest(0, 1, "2026-01-02 05:04:09.000 +0900 10 11 E Tag: the same, after the zone changed");
+        l.ingest(0, 1, "2026-01-02 03:05:00.000 +0700 10 11 E Tag: new");
+        l.ingest(0, 1, "2026-01-02 02:06:00.000 +0600 10 11 E Tag: new, further west");
+        assert_eq!(messages(&l), ["new", "new, further west"]);
+        assert_eq!(l.read(total, 1).first, total);
+    }
+
+    #[test]
+    fn clear_drops_late_lines_of_old_phones() {
+        let l = streaming();
+        let t = "01-02 03:04:10.000";
+        // Around the real time, which gives lines without a year theirs.
+        let year = 1970 + ms_between(UNIX_EPOCH, SystemTime::now()) / 31_556_952_000;
+        l.set_clock(0, clock(&format!("{year}-{t} +0700")), SystemTime::now());
+        l.clear().1.unwrap();
+        l.ingest(0, 1, "01-02 03:04:09.000 10 11 E Tag: old");
+        l.ingest(0, 1, "12-31 23:59:59.000 10 11 E Tag: last year");
+        l.ingest(0, 1, "01-02 03:05:00.000 10 11 E Tag: new");
+        assert_eq!(messages(&l), ["new"]);
+    }
+
+    #[test]
+    fn clear_holds_lines_until_the_clock_is_read_again() {
+        let l = streaming();
+        l.set_clock(0, clock("2026-06-02 03:00:00.000 +0000"), SystemTime::now());
+        // The phone's clock went an hour ahead since. Set up as `clear` does, without its thread.
+        l.streams.lock().unwrap()[0].clear(SystemTime::now());
+        l.ingest(0, 1, "2026-06-02 04:00:01.500 +0000 10 11 E Tag: old, on its way");
+        l.ingest(0, 1, "2026-06-02 04:00:03.000 +0000 10 11 E Tag: new");
+        assert!(l.read(0, 1).lines.is_empty(), "held");
+        l.confirm_clear(0, "test", 0);
+        assert!(l.read(0, 1).lines.is_empty(), "an earlier Clear doesn't let them through");
+        l.set_clock(0, clock("2026-06-02 04:00:02.000 +0000"), SystemTime::now());
+        l.confirm_clear(0, "test", 1);
+        assert_eq!(messages(&l), ["new"]);
+    }
+
+    #[test]
+    fn a_clock_read_before_clear_does_not_settle_it() {
+        let mut s = Stream::new(0, "test", None);
+        let t = SystemTime::now();
+        let at = |secs| t + Duration::from_secs(secs);
+        s.clear(at(10));
+        s.set_clock((5_000, 0), at(5));
+        assert_eq!(s.cutoff, None);
+        s.set_clock((12_000, 0), at(12));
+        assert_eq!(s.cutoff, Some(10_000));
+        s.set_clock((90_000, 0), at(11));
+        assert_eq!(s.clock, Some((12_000, at(12))), "a late answer is ignored");
+    }
+
+    #[test]
+    fn clear_while_disconnected_counts_the_time_since_the_clock_was_read() {
+        let mut s = Stream::new(0, "test", None);
+        let read = SystemTime::now();
+        s.set_clock((1_000, 0), read);
+        s.clear(read + Duration::from_secs(600));
+        assert_eq!(s.cutoff, Some(601_000));
+        assert!(s.held.is_none());
+    }
+
+    #[test]
+    fn cutoff_goes_when_the_clock_is_set_back() {
+        let mut s = Stream::new(0, "test", Some(100_000));
+        let now = SystemTime::now();
+        s.set_clock((98_000, 0), now);
+        assert_eq!(s.cutoff, Some(100_000), "a little behind is only latency");
+        s.set_clock((50_000, 0), now);
+        assert_eq!(s.cutoff, None);
+    }
+
+    #[test]
+    fn resumes_across_new_year_and_zones() {
+        let l = streaming();
+        l.ingest(0, 1, "2026-12-31 23:59:59.000 +0700 10 11 E Tag: a");
+        {
+            let s = &mut l.streams.lock().unwrap()[0];
+            s.resume_from = s.last.as_ref().map(|l| l.0);
+        }
+        l.ingest(0, 1, "2026-12-31 23:59:58.000 +0700 10 11 E Tag: before");
+        l.ingest(0, 1, "2027-01-01 01:59:59.000 +0900 10 11 E Tag: a");
+        l.ingest(0, 1, "2027-01-01 00:00:01.000 +0700 10 11 E Tag: b");
+        assert_eq!(messages(&l), ["a", "b"]);
+    }
+
+    #[test]
+    fn cutoffs_survive_a_restart_and_another_copy_of_the_app() {
+        let dir = std::env::temp_dir().join(format!("adbqr-logcat-test-{}", std::process::id()));
+        let path = dir.join("logcat.json");
+        let (a, b) = (streaming(), streaming());
+        b.streams.lock().unwrap()[0].serialno = "other".into();
+        for l in [&a, &b] {
+            l.load(&path);
+            l.set_clock(0, clock("2026-01-02 03:04:10.000 +0700"), SystemTime::now());
+            l.clear().1.unwrap();
+            messages(l);
+        }
+        // Not changed since, so this doesn't write over what another copy saved.
+        a.set_clock(0, clock("2026-01-02 03:05:00.000 +0700"), SystemTime::now());
+        let again = Logcat::new();
+        again.load(&path);
+        for (i, l) in [&a, &b].into_iter().enumerate() {
+            let (serialno, cutoff) = {
+                let s = &l.streams.lock().unwrap()[0];
+                (s.serialno.clone(), s.cutoff)
+            };
+            again.watch(&serialno);
+            assert!(cutoff.is_some());
+            assert_eq!(again.streams.lock().unwrap()[i].cutoff, cutoff);
+            again.unwatch(&serialno);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erases_ticked_phones_and_reports_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("adbqr-erase-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("adb");
+        let script = format!("#!/bin/sh\necho \"$@\" >> '{}/calls'\n[ \"$2\" = bad ] && echo \"failed to clear the 'main' log\"\nexit 0\n", dir.display());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let l = Logcat::new();
+        for (i, (name, watched)) in [("good", true), ("bad", true), ("gone", true), ("unticked", false)].into_iter().enumerate() {
+            l.streams.lock().unwrap().push(Stream { watched, ..Stream::new(i as u16, name, None) });
+        }
+        let _ = l.resolve.set(Arc::new(move |s: &str| (s != "gone").then(|| (Adb::new(fake.clone(), None), s.to_string()))));
+        let failed = l.erase();
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        let mut calls: Vec<&str> = calls.lines().collect();
+        calls.sort();
+        assert_eq!(calls, ["-s bad logcat -c", "-s good logcat -c"]);
+        assert_eq!(failed, [("bad".into(), "failed to clear the 'main' log".into()), ("gone".to_string(), "not connected".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_clocks_and_zones() {
+        assert_eq!(parse_clock("1798539710.043358937 +0700\r"), Some((1_798_539_710_043, 25_200_000)));
+        assert_eq!(parse_clock("1709208000.N -0330"), Some((1_709_208_000_999, -12_600_000)));
+        assert_eq!(clock("2024-02-29 12:00:00.250 +0000").0, 1_709_208_000_250);
+        assert_eq!(clock("2026-12-29 17:21:50.043 +0700").0, 1_798_539_710_043);
+        assert_eq!(parse_clock("  PID NAME"), None);
+        assert_eq!(parse_clock("sh: date: not found"), None);
+        let l = parse_line("2026-12-29 17:21:48.742 +0700   733  1744 W AppOps  : a: b").unwrap();
+        assert_eq!((l.time.as_str(), l.pid, l.tid, l.tag.as_str(), l.msg.as_str()), ("12-29 17:21:48.742", 733, 1744, "AppOps", "a: b"));
     }
 
     #[test]

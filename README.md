@@ -72,7 +72,7 @@ The **Logcat** tab streams `adb logcat` from the phones you tick on the left, ov
 
 ![The Logcat tab with three phones streaming and a crash selected](docs/logcat.png)
 
-Each phone starts with its last 500 lines, then follows new ones. Lines are listed in the order they arrive, so the 500 older lines of a phone you tick come in as one block. Up to 100,000 lines are kept; the oldest are dropped after that. A phone that drops off (Wi-Fi lost, cable pulled, adb restarted) shows **Not connected** and picks up again on its own when it's back, starting after the last line it sent, so lines logged while it was away aren't lost as long as the phone still has them.
+Each phone starts with its last 500 lines, then follows new ones. Lines are listed in the order they arrive, so the 500 older lines of a phone you tick come in as one block. Up to 20,000 lines are kept; the oldest are dropped after that. A phone that drops off (Wi-Fi lost, cable pulled, adb restarted) shows **Not connected** and picks up again on its own when it's back, starting after the last line it sent, so lines logged while it was away aren't lost as long as the phone still has them.
 
 **Filtering.** Everything filters as you type:
 
@@ -103,7 +103,7 @@ Each phone starts with its last 500 lines, then follows new ones. Lines are list
 
 **Crashes.** adbqr spots Java crashes (`FATAL EXCEPTION`), native crashes (`Fatal signal`) and ANRs as they come in and lists them on the left with the app and the exception, newest first. Click one to jump to it. They're also marked in red in the strip beside the scrollbar, along with Highlight matches; click the strip to jump. The **Logcat** tab shows a count of new crashes while you're on the Devices tab.
 
-**Reading and saving.** Click a line to see all of it below the list, with its phone, time, PID, TID, app and tag; Shift+click selects a range. **Copy** (or Ctrl+C) copies the selected lines, or every line shown if none are selected. **Save** writes the lines shown to `logcat-<date>-<time>.txt` in your Downloads folder. **Pause** freezes the list while lines keep arriving; **Resume** adds them. Scrolling up stops following new lines; the **Jump to bottom** button or End starts again. Untick **Jump to bottom** in the toolbar to never follow new lines; it's on by default and remembered. **Clear** empties the list; the phones keep streaming. Ctrl+F jumps to the filter box.
+**Reading and saving.** Click a line to see all of it below the list, with its phone, time, PID, TID, app and tag; Shift+click selects a range. **Copy** (or Ctrl+C) copies the selected lines, or every line shown if none are selected. **Save** writes the lines shown to `logcat-<date>-<time>.txt` in your Downloads folder. **Pause** freezes the list while lines keep arriving; **Resume** adds them. Scrolling up stops following new lines; the **Jump to bottom** button or End starts again. Untick **Jump to bottom** in the toolbar to never follow new lines; it's on by default and remembered. **Clear** removes every line so far; they don't come back when a phone reconnects or adbqr restarts, unless the phone's clock is set back to before the Clear. The phones keep streaming. With **Clear on phone too** ticked, Clear also erases the log on every ticked phone (`adb logcat -c`), including phones shared with you, so Android Studio and other tools lose those lines as well; untick it to leave the phones' own logs alone. It's on by default and remembered. Ctrl+F jumps to the filter box.
 
 ### Remote debugging
 

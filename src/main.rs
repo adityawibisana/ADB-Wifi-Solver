@@ -55,6 +55,8 @@ fn main() {
             app::fix_firewall,
             app::logcat_watch,
             app::get_logcat,
+            app::clear_logcat,
+            app::erase_logcat,
             app::save_logcat,
             app::reveal_file,
             app::remote_save,

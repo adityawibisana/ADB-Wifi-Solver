@@ -9,7 +9,7 @@
 // the lines shown, in order. Uses $, esc, put, invoke, state and the phone
 // name helpers from app.js.
 
-const LC_MAX = 100000;
+const LC_MAX = 20000;
 const LC_ROW = 20; // px, keep in step with .lc-row in style.css
 const LC_TAG = 140; // px, the Tag column until it is resized
 const LC_TAG_MIN = 60; // px, as in --lc-grid in style.css
@@ -31,6 +31,8 @@ const lc = {
   base: 0, // number of lines[0]
   seen: 0, // lines read from the Rust side so far
   drainUntil: 0,
+  clears: 0, // bumped when a Clear starts and when it's done; a read during one is thrown away
+  clearing: 0, // Clears not done yet
   procsVersion: 0,
   procs: new Map(), // stream id -> Map(pid -> process name)
   packages: [],
@@ -45,6 +47,7 @@ const lc = {
   paused: false,
   pausedAt: 0, // first line number not yet filtered while paused
   follow: true, // the Jump to bottom checkbox: whether new lines may move the list
+  erase: true, // the Clear on phone too checkbox
   tail: true, // following right now; never while `follow` is off
   top: 0, // scroll position last seen or set, to tell scrolling up from following
   place: null, // { n, off }: line at the top of the list while not following, kept until the next scroll
@@ -74,6 +77,7 @@ function lcLoad() {
     if (saved.filter) Object.assign(lc.filter, saved.filter);
     if (Array.isArray(saved.presets)) lc.presets = saved.presets;
     if (saved.tagWidth >= LC_TAG_MIN) lc.tagWidth = Number(saved.tagWidth);
+    lc.erase = saved.erase !== false;
     if (saved.follow === false) lc.follow = lc.tail = false;
     const tab = localStorage.getItem(LC_TAB_STORE);
     lc.tab = ["logcat", "remote"].includes(tab) ? tab : "devices";
@@ -82,7 +86,7 @@ function lcLoad() {
 
 function lcSave() {
   try {
-    localStorage.setItem(LC_STORE, JSON.stringify({ filter: lc.filter, presets: lc.presets, follow: lc.follow, tagWidth: lc.tagWidth }));
+    localStorage.setItem(LC_STORE, JSON.stringify({ filter: lc.filter, presets: lc.presets, follow: lc.follow, erase: lc.erase, tagWidth: lc.tagWidth }));
   } catch (_) {}
 }
 
@@ -412,13 +416,14 @@ async function lcPoll() {
   if (!live && Date.now() > lc.drainUntil) return;
   lcPolling = true;
   const start = performance.now();
+  const clears = lc.clears;
   let more = false;
   let failed = false;
   try {
     const chunk = await invoke("get_logcat", { from: lc.seen, procsVersion: lc.procsVersion });
     // Lines already filtered whose app just became known (or changed) are
     // filtered again; the process lists change every few seconds, mostly for
-    // processes with no lines here, and refiltering 100,000 lines isn't free.
+    // processes with no lines here, and refiltering every line isn't free.
     let refilter = false;
     if (chunk.procs) {
       const changed = (lc.filter.pkg || lc.q?.usesPkg) && lcProcsChanged(chunk.procs);
@@ -430,9 +435,12 @@ async function lcPoll() {
       // A partly typed app name that became a whole one matches differently.
       if (lc.filter.pkg && exact !== lc.packages.includes(lc.filter.pkg)) refilter = true;
     }
-    lc.seen = chunk.first + chunk.lines.length;
-    more = lc.seen < chunk.total;
-    if (chunk.lines.length) lcAdd(chunk.lines);
+    // Read around a Clear, it may hold cleared lines; new ones are read again next time.
+    if (!lc.clearing && clears === lc.clears) {
+      lc.seen = chunk.first + chunk.lines.length;
+      more = lc.seen < chunk.total;
+      if (chunk.lines.length) lcAdd(chunk.lines);
+    }
     if (refilter) lcRefilter();
   } catch (err) {
     failed = true; // the interval below tries again
@@ -443,6 +451,27 @@ async function lcPoll() {
   if (failed) return;
   const pace = lc.tab === "logcat" && !document.hidden ? LC_PACE : LC_PACE_HIDDEN;
   lcPollTimer = setTimeout(lcPoll, more ? 0 : Math.max(0, pace - (performance.now() - start)));
+}
+
+/** Forgets the lines on the Rust side too, including those not read yet or still on their way. */
+async function lcClear() {
+  lc.clears++;
+  lc.clearing++;
+  try {
+    lc.seen = Math.max(lc.seen, await invoke("clear_logcat"));
+  } catch (err) {
+    console.error(err);
+  } finally {
+    lc.clears++;
+    lc.clearing--;
+  }
+  if (!lc.erase) return;
+  try {
+    await invoke("erase_logcat");
+  } catch (err) {
+    lc.saved = { ok: false, text: String(err) };
+    lcRenderStatus();
+  }
 }
 
 function lcAdd(lines) {
@@ -465,10 +494,10 @@ function lcAdd(lines) {
   lcRenderCrashes();
 }
 
-/** Drops the oldest lines past LC_MAX, a few thousand at a time. */
+/** Drops the oldest lines past LC_MAX, a thousand or more at a time. */
 function lcTrim() {
   const extra = lc.lines.length - LC_MAX;
-  if (extra < 5000) return;
+  if (extra < 1000) return;
   lc.lines.splice(0, extra);
   lc.base += extra;
   const cut = lowerBound(lc.view, lc.base);
@@ -644,7 +673,7 @@ function lcPaintMarks() {
   const y = (i) => Math.min(h - 2, Math.floor((i / total) * h));
   if (lc.matches.length) {
     g.fillStyle = css.getPropertyValue("--mark-hit").trim();
-    // By pixel, not by match: there can be 100,000 matches.
+    // By pixel, not by match: there can be thousands of matches.
     let from = 0; // first match at or after this pixel's first line
     for (let py = 0; py < h && from < lc.matches.length; py++) {
       const next = Math.ceil(((py + 1) / h) * total);
@@ -1059,6 +1088,11 @@ $("lc-follow").addEventListener("change", (e) => {
   lcPaintSoon();
 });
 
+$("lc-erase").addEventListener("change", (e) => {
+  lc.erase = e.target.checked;
+  lcSave();
+});
+
 $("lc-list").addEventListener("scroll", () => {
   lcNoteScroll();
   lcPaintSoon();
@@ -1248,6 +1282,7 @@ document.addEventListener("click", async (e) => {
       lcPaintSoon(true);
       break;
     case "clear":
+      lcClear();
       lc.base += lc.lines.length;
       lc.lines = [];
       lc.view = [];
@@ -1423,6 +1458,7 @@ try {
   lc.qError = err.message;
 }
 $("lc-follow").checked = lc.follow;
+$("lc-erase").checked = lc.erase;
 lcRenderControls();
 lcShowTab(lc.tab);
 setInterval(lcPoll, 250); // starts reading when a phone is ticked; lcPoll keeps itself going after that
