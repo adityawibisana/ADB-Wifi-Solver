@@ -744,7 +744,7 @@ details.fw-step > :not(summary) { margin-top: 10px; }
   font: inherit;
   font-size: 12px;
 }
-.lc-app input { width: 200px; height: 28px; font-size: 12px; }
+.lc-app input { width: 160px; height: 28px; font-size: 12px; }
 
 .lc-search {
   flex: 1;
@@ -823,7 +823,8 @@ details.fw-step > :not(summary) { margin-top: 10px; }
   outline: none;
   font: 12px/20px var(--mono);
 }
-.lc-spacer { width: 1px; }
+/* Clips the rows: when a filter shortens the list, the ones still drawn mustn't make it scroll further. */
+.lc-spacer { position: relative; overflow: hidden; }
 .lc-rows { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
 .lc-marks { width: 10px; flex: none; border-left: 1px solid var(--border); cursor: pointer; }
 

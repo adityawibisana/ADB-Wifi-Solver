@@ -1107,10 +1107,14 @@ pub fn logcat_watch(shared: S, serialno: String, on: bool) {
 }
 
 /// Logcat lines after the first `from` ever received, and the phones'
-/// process lists if they changed since `procs_version`.
+/// process lists if they changed since `procs_version`. Waits up to a second
+/// for something new, off the main thread.
 #[tauri::command]
-pub fn get_logcat(shared: S, from: u64, procs_version: u64) -> logcat::Chunk {
-    shared.logcat.read(from, procs_version)
+pub async fn get_logcat(shared: S<'_>, from: u64, procs_version: u64) -> Result<logcat::Chunk, String> {
+    let logcat = shared.logcat.clone();
+    tauri::async_runtime::spawn_blocking(move || logcat.read_wait(from, procs_version, Duration::from_secs(1)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Writes logcat text to a file in the Downloads folder and returns its path.

@@ -103,7 +103,7 @@ Each phone starts with its last 500 lines, then follows new ones. Lines are list
 
 **Crashes.** adbqr spots Java crashes (`FATAL EXCEPTION`), native crashes (`Fatal signal`) and ANRs as they come in and lists them on the left with the app and the exception, newest first. Click one to jump to it. They're also marked in red in the strip beside the scrollbar, along with Highlight matches; click the strip to jump. The **Logcat** tab shows a count of new crashes while you're on the Devices tab.
 
-**Reading and saving.** Click a line to see all of it below the list, with its phone, time, PID, TID, app and tag; Shift+click selects a range. **Copy** (or Ctrl+C) copies the selected lines, or every line shown if none are selected. **Save** writes the lines shown to `logcat-<date>-<time>.txt` in your Downloads folder. **Pause** freezes the list while lines keep arriving; **Resume** adds them. Scrolling up stops following new lines; **Jump to bottom** or End starts again. **Clear** empties the list; the phones keep streaming. Ctrl+F jumps to the filter box.
+**Reading and saving.** Click a line to see all of it below the list, with its phone, time, PID, TID, app and tag; Shift+click selects a range. **Copy** (or Ctrl+C) copies the selected lines, or every line shown if none are selected. **Save** writes the lines shown to `logcat-<date>-<time>.txt` in your Downloads folder. **Pause** freezes the list while lines keep arriving; **Resume** adds them. Scrolling up stops following new lines; the **Jump to bottom** button or End starts again. Untick **Jump to bottom** in the toolbar to never follow new lines; it's on by default and remembered. **Clear** empties the list; the phones keep streaming. Ctrl+F jumps to the filter box.
 
 ### Remote debugging
 
@@ -180,7 +180,7 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 
 Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs), with the mDNS client in [`src/mdns.rs`](src/mdns.rs), the ARP, gateway and port-scan helpers in [`src/net.rs`](src/net.rs), and the remembered phones in [`src/history.rs`](src/history.rs).
 
-The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` when streaming starts, when a line's PID isn't known yet and every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page reads new lines a few times a second and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
+The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` when streaming starts, when a line's PID isn't known yet and every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page gets new lines as they arrive (at most about 30 times a second) and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
 
 Remote debugging is in [`src/remote/`](src/remote): the relay client and settings, the end-to-end encryption ([`e2e.rs`](src/remote/e2e.rs): SPAKE2, then Noise `XXpsk3` to pair and `IK` for tunnels), the owner's side ([`share.rs`](src/remote/share.rs)), the developer's side ([`connect.rs`](src/remote/connect.rs)), the direct path over QUIC with UDP hole punching ([`direct.rs`](src/remote/direct.rs)) and the adbd stand-in that carries adb's device protocol to the owner's adb server ([`bridge.rs`](src/remote/bridge.rs)). The relay is its own crate in [`relay/`](relay), and what both sides share is in [`proto/`](proto).
 

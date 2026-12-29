@@ -16,7 +16,7 @@ use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Lines kept for the window. It keeps as many itself, so this only has to
 /// cover what arrives while it isn't reading, like while a menu is open.
@@ -102,6 +102,8 @@ struct Buffer {
 
 pub struct Logcat {
     buf: Mutex<Buffer>,
+    /// Signalled when there's something new to [`read`](Self::read).
+    news: Condvar,
     streams: Mutex<Vec<Stream>>,
     procs_version: AtomicU64,
     /// Set to read the process lists now instead of at the next [`PS_EVERY`].
@@ -142,6 +144,7 @@ impl Logcat {
     pub fn new() -> Arc<Logcat> {
         Arc::new(Logcat {
             buf: Mutex::default(),
+            news: Condvar::new(),
             streams: Mutex::default(),
             procs_version: AtomicU64::new(1),
             ps_now: (Mutex::new(false), Condvar::new()),
@@ -257,13 +260,37 @@ impl Logcat {
             .collect()
     }
 
+    /// Like [`read`](Self::read), but if there's nothing new yet, waits up to
+    /// `wait` for it, so the window gets a line as soon as it arrives.
+    pub fn read_wait(&self, from: u64, procs_version: u64, wait: Duration) -> Chunk {
+        let until = Instant::now() + wait;
+        let mut buf = self.buf.lock().unwrap();
+        while buf.total <= from && self.procs_version.load(Ordering::Relaxed) == procs_version {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            buf = self.news.wait_timeout(buf, left).unwrap().0;
+        }
+        drop(buf);
+        self.read(from, procs_version)
+    }
+
+    /// Notes that a process list changed. Call without holding `buf`.
+    fn procs_changed(&self) {
+        // Under the lock, so a reader about to wait can't miss it.
+        let _buf = self.buf.lock().unwrap();
+        self.procs_version.fetch_add(1, Ordering::Relaxed);
+        self.news.notify_all();
+    }
+
     /// Lines after the first `from` ever added (as many as are still kept, up
     /// to [`MAX_CHUNK`]), and the process lists if newer than `procs_version`.
     pub fn read(&self, from: u64, procs_version: u64) -> Chunk {
         let buf = self.buf.lock().unwrap();
         let first_kept = buf.total - buf.lines.len() as u64;
         let first = from.clamp(first_kept, buf.total);
-        let lines = buf.lines.iter().skip((first - first_kept) as usize).take(MAX_CHUNK).cloned().collect();
+        let lines = buf.lines.range((first - first_kept) as usize..).take(MAX_CHUNK).cloned().collect();
         let total = buf.total;
         drop(buf);
         let version = self.procs_version.load(Ordering::Relaxed);
@@ -420,10 +447,11 @@ impl Logcat {
             s.last_keys.clear();
         }
         s.last_keys.insert(key);
+        let mut started = false;
         if line.tag == "ActivityManager" {
             if let Some((pid, name)) = parse_start_proc(&line.msg) {
                 s.procs.insert(pid, name);
-                self.procs_version.fetch_add(1, Ordering::Relaxed);
+                started = true;
             }
         }
         let unknown = line.pid != 0 && !s.procs.contains_key(&line.pid) && s.asked.insert(line.pid);
@@ -431,6 +459,9 @@ impl Logcat {
             s.asked.clear();
         }
         drop(streams);
+        if started {
+            self.procs_changed();
+        }
         if unknown {
             self.want_procs();
         }
@@ -441,6 +472,8 @@ impl Logcat {
         }
         buf.lines.push_back(line);
         buf.total += 1;
+        drop(buf);
+        self.news.notify_all();
     }
 
     /// Reads the process list of every phone being streamed.
@@ -485,11 +518,12 @@ impl Logcat {
                     changed = true;
                 }
             }
-            if changed {
-                self.procs_version.fetch_add(1, Ordering::Relaxed);
-            }
             // A PID can come back as another process: ask again about any that turn up unknown after this.
             s.asked.clear();
+            drop(streams);
+            if changed {
+                self.procs_changed();
+            }
         }
     }
 }
@@ -562,6 +596,73 @@ pub fn parse_start_proc(msg: &str) -> Option<(u32, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone being streamed, without adb.
+    fn streaming() -> Arc<Logcat> {
+        let l = Logcat::new();
+        l.streams.lock().unwrap().push(Stream {
+            id: 0,
+            serialno: "test".into(),
+            watched: true,
+            generation: 1,
+            status: Status::Streaming,
+            child: None,
+            procs: HashMap::new(),
+            old_ps: false,
+            last_time: None,
+            last_keys: HashSet::new(),
+            resume_from: None,
+            asked: HashSet::new(),
+        });
+        l
+    }
+
+    #[test]
+    fn read_wait_returns_when_a_line_arrives() {
+        let l = streaming();
+        let me = l.clone();
+        let reader = thread::spawn(move || {
+            let c = me.read_wait(0, 1, Duration::from_secs(20));
+            (c, Instant::now())
+        });
+        thread::sleep(Duration::from_millis(50));
+        let sent = Instant::now();
+        l.ingest(0, 1, "01-02 03:04:05.006 10 11 E Tag: hello");
+        let (c, got) = reader.join().unwrap();
+        assert_eq!((c.first, c.total, c.lines[0].msg.as_str()), (0, 1, "hello"));
+        assert!(got.saturating_duration_since(sent) < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn read_wait_returns_when_a_process_starts() {
+        let l = streaming();
+        let me = l.clone();
+        // Already past the line, so only the new process list can wake it.
+        let reader = thread::spawn(move || me.read_wait(1, 1, Duration::from_secs(20)));
+        thread::sleep(Duration::from_millis(50));
+        l.ingest(0, 1, "01-02 03:04:05.006 10 11 I ActivityManager: Start proc 77:com.x/u0a1 for x");
+        let c = reader.join().unwrap();
+        assert_eq!(c.procs.unwrap()[0].list, vec![(77, "com.x".to_string())]);
+    }
+
+    #[test]
+    fn read_wait_gives_up() {
+        let c = streaming().read_wait(0, 1, Duration::from_millis(20));
+        assert!(c.lines.is_empty() && c.procs.is_none());
+    }
+
+    #[test]
+    fn reads_in_chunks_and_drops_the_oldest() {
+        let l = streaming();
+        for i in 0..MAX_LINES + 10 {
+            l.ingest(0, 1, &format!("01-02 03:04:05.006 10 11 E Tag: {i}"));
+        }
+        let c = l.read(0, 1);
+        assert_eq!((c.first, c.lines.len(), c.lines[0].msg.as_str()), (10, MAX_CHUNK, "10"));
+        let c = l.read(c.total - 1, 1);
+        assert_eq!((c.lines.len(), c.lines[0].msg.clone()), (1, (MAX_LINES + 9).to_string()));
+        assert!(l.read(c.total + 5, 1).lines.is_empty());
+    }
 
     #[test]
     fn parses_threadtime() {

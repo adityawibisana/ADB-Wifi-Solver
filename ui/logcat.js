@@ -1,7 +1,7 @@
 "use strict";
 
 // The Logcat tab. The Rust side streams `adb logcat` from the ticked phones
-// into one buffer; this polls it (get_logcat), keeps up to LC_MAX lines and
+// into one buffer; this reads it (get_logcat, which waits for new lines), keeps up to LC_MAX lines and
 // does all the filtering here, so a filter change shows at once. Only the
 // rows on screen are in the DOM.
 //
@@ -11,6 +11,8 @@
 
 const LC_MAX = 100000;
 const LC_ROW = 20; // px, keep in step with .lc-row in style.css
+const LC_PACE = 33; // ms between reads while lines keep coming; the first one after a quiet spell shows at once
+const LC_PACE_HIDDEN = 250; // the same while the tab or window isn't visible
 const LC_LEVELS = ["V", "D", "I", "W", "E", "F"];
 const LC_RANK = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 5 };
 const LC_COLORS = ["#5b9cff", "#e86bb8", "#2ec4b6", "#ff8c42", "#a78bfa", "#c9b458"];
@@ -40,7 +42,10 @@ const lc = {
   open: new Map(), // stream id -> the crash whose stack trace is still arriving
   paused: false,
   pausedAt: 0, // first line number not yet filtered while paused
-  tail: true,
+  follow: true, // the Jump to bottom checkbox: whether new lines may move the list
+  tail: true, // following right now; never while `follow` is off
+  top: 0, // scroll position last seen or set, to tell scrolling up from following
+  place: null, // { n, off }: line at the top of the list while not following, kept until the next scroll
   sel: null, // { a: anchor, b: focus } line numbers
   filter: { text: "", regex: false, cs: false, level: "V", pkg: "", mode: "filter", ctx: 0 },
   q: null,
@@ -65,6 +70,7 @@ function lcLoad() {
     const saved = JSON.parse(localStorage.getItem(LC_STORE) || "{}");
     if (saved.filter) Object.assign(lc.filter, saved.filter);
     if (Array.isArray(saved.presets)) lc.presets = saved.presets;
+    if (saved.follow === false) lc.follow = lc.tail = false;
     const tab = localStorage.getItem(LC_TAB_STORE);
     lc.tab = ["logcat", "remote"].includes(tab) ? tab : "devices";
   } catch (_) {}
@@ -72,7 +78,7 @@ function lcLoad() {
 
 function lcSave() {
   try {
-    localStorage.setItem(LC_STORE, JSON.stringify({ filter: lc.filter, presets: lc.presets }));
+    localStorage.setItem(LC_STORE, JSON.stringify({ filter: lc.filter, presets: lc.presets, follow: lc.follow }));
   } catch (_) {}
 }
 
@@ -307,8 +313,9 @@ function lcConsider(n) {
 
 /** Rebuilds the view after the filter changed, keeping the same lines on screen. */
 function lcRefilter() {
-  const list = $("lc-list");
-  const anchor = lc.view[Math.floor(list.scrollTop / LC_ROW)];
+  lcNoteScroll();
+  lcKeepPlace();
+  const match = lc.matches[lc.matchAt];
   lc.gen++;
   lc.view = [];
   lc.matches = [];
@@ -316,12 +323,12 @@ function lcRefilter() {
   lc.ctx.clear();
   const end = lc.paused ? lc.pausedAt : lc.base + lc.lines.length;
   for (let n = lc.base; n < end; n++) lcConsider(n);
-  lcSizeList();
-  if (lc.tail) {
-    list.scrollTop = list.scrollHeight;
-  } else if (anchor != null) {
-    list.scrollTop = lowerBound(lc.view, anchor) * LC_ROW;
+  if (match != null) {
+    const m = lowerBound(lc.matches, match);
+    if (lc.matches[m] === match) lc.matchAt = m;
   }
+  lcSizeList();
+  lcRestoreScroll();
   lcPaintSoon(true);
 }
 
@@ -392,13 +399,17 @@ function lcCrashStart(l, n) {
 // ---------- reading lines ----------
 
 let lcPolling = false;
+let lcPollTimer = 0;
 
 async function lcPoll() {
   if (lcPolling) return;
+  clearTimeout(lcPollTimer);
   const live = lc.phones.some((p) => p.watched);
   if (!live && Date.now() > lc.drainUntil) return;
   lcPolling = true;
+  const start = performance.now();
   let more = false;
+  let failed = false;
   try {
     const chunk = await invoke("get_logcat", { from: lc.seen, procsVersion: lc.procsVersion });
     // Lines already filtered whose app just became known (or changed) are
@@ -420,14 +431,18 @@ async function lcPoll() {
     if (chunk.lines.length) lcAdd(chunk.lines);
     if (refilter) lcRefilter();
   } catch (err) {
+    failed = true; // the interval below tries again
     console.error(err);
   } finally {
     lcPolling = false;
   }
-  if (more) setTimeout(lcPoll, 0);
+  if (failed) return;
+  const pace = lc.tab === "logcat" && !document.hidden ? LC_PACE : LC_PACE_HIDDEN;
+  lcPollTimer = setTimeout(lcPoll, more ? 0 : Math.max(0, pace - (performance.now() - start)));
 }
 
 function lcAdd(lines) {
+  lcNoteScroll(); // before the list grows: a scroll event may still be on its way
   const now = Date.now();
   const start = lc.base + lc.lines.length;
   for (let i = 0; i < lines.length; i++) {
@@ -441,7 +456,7 @@ function lcAdd(lines) {
   }
   lcTrim();
   lcSizeList();
-  if (lc.tail && !lc.paused) $("lc-list").scrollTop = $("lc-list").scrollHeight;
+  if (lc.tail && !lc.paused) lcToBottom();
   lcPaintSoon(true);
   lcRenderCrashes();
 }
@@ -455,7 +470,7 @@ function lcTrim() {
   const cut = lowerBound(lc.view, lc.base);
   lc.view.splice(0, cut);
   const list = $("lc-list");
-  if (!lc.tail) list.scrollTop = Math.max(0, list.scrollTop - cut * LC_ROW);
+  if (!lc.tail) lcScrollTo(Math.max(0, list.scrollTop - cut * LC_ROW));
   const mcut = lowerBound(lc.matches, lc.base);
   lc.matches.splice(0, mcut);
   if (lc.matchAt >= 0) lc.matchAt = Math.max(-1, lc.matchAt - mcut);
@@ -482,6 +497,51 @@ function lcUpdatePackages() {
 
 function lcSizeList() {
   $("lc-spacer").style.height = `${lc.view.length * LC_ROW}px`;
+}
+
+/** Scrolls the list; noted in lc.top, so it isn't taken for the user scrolling. */
+function lcScrollTo(top) {
+  const list = $("lc-list");
+  list.scrollTop = top;
+  lc.top = list.scrollTop;
+}
+
+function lcToBottom() {
+  lc.place = null;
+  lcScrollTo($("lc-list").scrollHeight);
+}
+
+/**
+ * Remembers the line at the top of the list. A filter can hide it, or leave too
+ * few lines to scroll to it, so it's kept until the user scrolls: clearing the
+ * filter comes back to it.
+ */
+function lcKeepPlace() {
+  if (lc.tail || lc.place || !$("lc-list").clientHeight) return;
+  const n = lc.view[Math.floor(lc.top / LC_ROW)];
+  if (n != null) lc.place = { n, off: lc.top % LC_ROW };
+}
+
+/** After the view changed: to the end when following, else back to the same line. */
+function lcRestoreScroll() {
+  if (lc.tail) lcToBottom();
+  else if (lc.place) lcScrollTo(lowerBound(lc.view, lc.place.n) * LC_ROW + lc.place.off);
+}
+
+/** Stops following new lines when scrolled up, and follows again at the end. */
+function lcNoteScroll() {
+  const list = $("lc-list");
+  if (!list.clientHeight) return; // on another tab
+  const top = list.scrollTop;
+  const below = list.scrollHeight - top - list.clientHeight;
+  // Any scroll up counts, however small: new lines come too often to scroll a
+  // whole row between two of them.
+  // Only a scroll down to the end follows again: the browser also moves the
+  // list up by itself, when it gets shorter or the space for it taller.
+  if (top < lc.top && below > 1) lc.tail = false;
+  else if (top > lc.top && below < LC_ROW) lc.tail = lc.follow;
+  if (top !== lc.top) lc.place = null;
+  lc.top = top;
 }
 
 function lcPaintSoon(remark) {
@@ -549,8 +609,8 @@ function lcPaint() {
   }
   const rows = $("lc-rows");
   rows.style.transform = `translateY(${first * LC_ROW}px)`;
-  rows.innerHTML = html;
-  $("lc-jump").hidden = lc.tail || !lc.view.length;
+  put(rows, html); // following new lines paints again on the scroll event, with the same rows
+  $("lc-jump").hidden = lc.tail || !lc.view.length || list.scrollHeight - list.scrollTop - list.clientHeight < LC_ROW;
   if (lc.remark) {
     lc.remark = false;
     lcPaintMarks();
@@ -580,11 +640,13 @@ function lcPaintMarks() {
   const y = (i) => Math.min(h - 2, Math.floor((i / total) * h));
   if (lc.matches.length) {
     g.fillStyle = css.getPropertyValue("--mark-hit").trim();
-    let prev = -1;
-    for (const n of lc.matches) {
-      const py = y(lowerBound(lc.view, n));
-      if (py !== prev) g.fillRect(1, py, w - 2, 2);
-      prev = py;
+    // By pixel, not by match: there can be 100,000 matches.
+    let from = 0; // first match at or after this pixel's first line
+    for (let py = 0; py < h && from < lc.matches.length; py++) {
+      const next = Math.ceil(((py + 1) / h) * total);
+      const to = next < total ? lowerBound(lc.matches, lc.view[next]) : lc.matches.length;
+      if (to > from) g.fillRect(1, Math.min(h - 2, py), w - 2, 2);
+      from = to;
     }
   }
   g.fillStyle = css.getPropertyValue("--danger").trim();
@@ -795,6 +857,10 @@ function lcRender() {
 }
 
 function lcShowTab(tab) {
+  if (tab !== lc.tab) {
+    lcNoteScroll();
+    lcKeepPlace(); // a hidden list forgets how far it was scrolled
+  }
   lc.tab = tab;
   try {
     localStorage.setItem(LC_TAB_STORE, tab);
@@ -808,7 +874,7 @@ function lcShowTab(tab) {
     lc.unseenCrashes = 0;
     lcRenderCrashes();
     lcSizeList();
-    if (lc.tail) $("lc-list").scrollTop = $("lc-list").scrollHeight;
+    lcRestoreScroll();
     lcPaintSoon(true);
   }
 }
@@ -854,10 +920,11 @@ function lcJump(n, select = true) {
   const list = $("lc-list");
   const i = lowerBound(lc.view, n);
   lc.tail = false;
+  lc.place = null;
   if (select) lc.sel = { a: n, b: n };
   const m = lowerBound(lc.matches, n);
   if (lc.matches[m] === n) lc.matchAt = m;
-  list.scrollTop = Math.max(0, i * LC_ROW - list.clientHeight / 2 + LC_ROW);
+  lcScrollTo(Math.max(0, i * LC_ROW - list.clientHeight / 2 + LC_ROW));
   lcPaintSoon();
 }
 
@@ -953,7 +1020,7 @@ $("lc-query").addEventListener("input", (e) => {
     lc.filter.text = e.target.value;
     lcSave();
     lcSetQuery();
-  }, 150);
+  }, 50);
 });
 
 $("lc-query").addEventListener("keydown", (e) => {
@@ -972,7 +1039,7 @@ $("lc-pkg").addEventListener("input", (e) => {
     lcSave();
     lcRefilter();
     lcRenderPresets();
-  }, 200);
+  }, 50);
 });
 
 $("lc-ctx").addEventListener("change", (e) => {
@@ -981,14 +1048,42 @@ $("lc-ctx").addEventListener("change", (e) => {
   lcRefilter();
 });
 
-$("lc-list").addEventListener("scroll", () => {
-  const list = $("lc-list");
-  lc.tail = list.scrollHeight - list.scrollTop - list.clientHeight < LC_ROW;
+$("lc-follow").addEventListener("change", (e) => {
+  lc.follow = lc.tail = e.target.checked;
+  lcSave();
+  if (lc.follow) lcToBottom();
   lcPaintSoon();
 });
 
+$("lc-list").addEventListener("scroll", () => {
+  lcNoteScroll();
+  lcPaintSoon();
+});
+
+// Before the scroll itself, so new lines arriving meanwhile don't undo it.
+$("lc-list").addEventListener("wheel", (e) => {
+  const list = $("lc-list");
+  if (e.deltaY < 0 && list.scrollHeight > list.clientHeight) lc.tail = false;
+}, { passive: true });
+
+let lcHeight = 0; // of the list, before it was resized
 new ResizeObserver(() => {
-  if (lc.tail) $("lc-list").scrollTop = $("lc-list").scrollHeight;
+  const list = $("lc-list");
+  const h = list.clientHeight;
+  if (lc.tail) {
+    lcToBottom();
+  } else if (h) {
+    lc.top = list.scrollTop; // moved by the resize, not the user
+    // Selecting a line opens the details below the list: don't let them cover it.
+    if (lc.sel && h < lcHeight) {
+      const end = (lowerBound(lc.view, lc.sel.b) + 1) * LC_ROW;
+      if (end > lc.top + h && end <= lc.top + lcHeight) {
+        lc.place = null;
+        lcScrollTo(end - h);
+      }
+    }
+  }
+  if (h) lcHeight = h;
   lcPaintSoon(true);
 }).observe($("lc-list"));
 
@@ -1084,7 +1179,7 @@ document.addEventListener("click", async (e) => {
       } else {
         for (let n = lc.pausedAt; n < lc.base + lc.lines.length; n++) lcConsider(n);
         lcSizeList();
-        if (lc.tail) $("lc-list").scrollTop = $("lc-list").scrollHeight;
+        if (lc.tail) lcToBottom();
       }
       lcRenderControls();
       lcPaintSoon(true);
@@ -1099,9 +1194,11 @@ document.addEventListener("click", async (e) => {
       lc.ctx.clear();
       lc.open.clear();
       lc.sel = null;
-      lc.tail = true;
+      lc.tail = lc.follow;
+      lc.place = null;
       lc.pausedAt = lc.base;
       lcSizeList();
+      lcScrollTo(0);
       lcRenderCrashes();
       lcPaintSoon(true);
       break;
@@ -1142,8 +1239,8 @@ document.addEventListener("click", async (e) => {
       lcRenderStatus();
       break;
     case "tail":
-      lc.tail = true;
-      $("lc-list").scrollTop = $("lc-list").scrollHeight;
+      lc.tail = lc.follow;
+      lcToBottom();
       lcPaintSoon();
       break;
     case "unselect":
@@ -1215,7 +1312,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (lc.tab !== "logcat" || document.querySelector("dialog[open]")) return;
-  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
+  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== "checkbox";
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === "f") {
     e.preventDefault();
@@ -1236,12 +1333,14 @@ document.addEventListener("keydown", (e) => {
     lcPaintSoon();
   } else if (e.key === "End") {
     e.preventDefault();
-    lc.tail = true;
-    $("lc-list").scrollTop = $("lc-list").scrollHeight;
+    lc.tail = lc.follow;
+    lcToBottom();
   } else if (e.key === "Home") {
     e.preventDefault();
     lc.tail = false;
-    $("lc-list").scrollTop = 0;
+    lc.place = null;
+    lcScrollTo(0);
+    lcPaintSoon();
   } else if (e.key === "F3") {
     e.preventDefault();
     lcNextMatch(e.shiftKey ? -1 : 1);
@@ -1259,9 +1358,10 @@ try {
 } catch (err) {
   lc.qError = err.message;
 }
+$("lc-follow").checked = lc.follow;
 lcRenderControls();
 lcShowTab(lc.tab);
-setInterval(lcPoll, 250);
+setInterval(lcPoll, 250); // starts reading when a phone is ticked; lcPoll keeps itself going after that
 // age: filters move with the clock.
 setInterval(() => {
   if (lc.q?.usesAge && lc.tab === "logcat") lcRefilter();

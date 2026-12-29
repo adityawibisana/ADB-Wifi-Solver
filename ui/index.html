@@ -106,6 +106,8 @@
           <datalist id="lc-pkgs"></datalist>
         </label>
         <span class="spacer"></span>
+        <label class="field check" title="Keep the newest line in view. Scrolling up holds the list still until you go back to the end.">
+          <input id="lc-follow" type="checkbox" checked> Jump to bottom</label>
         <button class="btn small" data-lc="pause" id="lc-pause" title="Stop the view from changing. Lines keep arriving and show up when you resume.">Pause</button>
         <button class="btn small" data-lc="clear" title="Clear the view. The phones keep streaming.">Clear</button>
         <button class="btn small" data-lc="copy" id="lc-copy" title="Copy the selected lines, or every line shown">Copy</button>
@@ -114,8 +116,7 @@
 
       <div class="lc-list-wrap">
         <div class="lc-list" id="lc-list" tabindex="0">
-          <div class="lc-spacer" id="lc-spacer"></div>
-          <div class="lc-rows" id="lc-rows"></div>
+          <div class="lc-spacer" id="lc-spacer"><div class="lc-rows" id="lc-rows"></div></div>
         </div>
         <canvas class="lc-marks" id="lc-marks" title="Crashes and matches. Click to jump."></canvas>
         <div class="lc-empty" id="lc-empty" hidden></div>
