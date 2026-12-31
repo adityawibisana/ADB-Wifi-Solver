@@ -32,6 +32,10 @@ const WATCH_EVERY: Duration = Duration::from_secs(10);
 /// Waits between automatic tries for a phone that wasn't found, doubling up to the maximum.
 const RETRY_FIRST: Duration = Duration::from_secs(20);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// How often to look for phones without adb's mDNS, and how long to keep
+/// listing one that stopped answering (phones asleep miss a question or two).
+const NEARBY_EVERY: Duration = Duration::from_secs(6);
+const NEARBY_KEEP: Duration = Duration::from_secs(20);
 const MDNS_SUFFIX: &str = "._adb-tls-connect._tcp";
 
 #[derive(Default)]
@@ -62,6 +66,8 @@ pub struct Shared {
     timeout_secs: AtomicU64,
     session: Mutex<Option<Session>>,
     devices: Mutex<DeviceList>,
+    /// Phones this app's own mDNS found, and when. adb may not see them.
+    nearby: Mutex<Vec<(Instant, MdnsService)>>,
     refresh_now: AtomicBool,
     /// Serials being disconnected and addresses being reconnected.
     busy: Mutex<HashSet<String>>,
@@ -105,6 +111,7 @@ impl Shared {
             timeout_secs: AtomicU64::new(120),
             session: Mutex::default(),
             devices: Mutex::default(),
+            nearby: Mutex::default(),
             refresh_now: AtomicBool::new(false),
             busy: Mutex::default(),
             progress: Mutex::default(),
@@ -140,6 +147,7 @@ impl Shared {
         spawn_emitter(self.clone());
         spawn_device_poller(self.clone());
         spawn_watcher(self.clone());
+        spawn_nearby(self.clone());
         let me = Arc::downgrade(self);
         let resolve: logcat::Resolve = Arc::new(move |serialno: &str| {
             let me = me.upgrade()?;
@@ -421,6 +429,29 @@ impl Shared {
         out
     }
 
+    /// Phones to list under Available: the ones adb sees, then the ones only
+    /// this app does. Kept apart from `list.available`, because adb reconnects
+    /// phones it sees by itself but not these, so auto-reconnect must try them.
+    fn available(&self, list: &DeviceList) -> Vec<MdnsService> {
+        let nearby = self.nearby.lock().unwrap();
+        let connected: HashSet<String> = list
+            .devices
+            .iter()
+            .filter(|d| d.is_wireless() && d.state == "device")
+            .filter_map(|d| self.serialno_of(&d.serial))
+            .collect();
+        let fresh = nearby
+            .iter()
+            .filter(|(t, s)| {
+                t.elapsed() < NEARBY_KEEP
+                    && !adb::serial_of_instance(&s.instance).is_some_and(|sn| connected.contains(sn))
+            })
+            .map(|(_, s)| s.clone());
+        // `reconnectable` keeps the first entry per phone, so adb's win.
+        let all: Vec<MdnsService> = list.available.iter().cloned().chain(fresh).collect();
+        adb::reconnectable(&all, &list.devices)
+    }
+
     /// Records where the phones connected over Wi-Fi are, to find them again later.
     fn observe(&self, adb: &Adb, devices: &[Device], services: &[MdnsService]) {
         // Remote phones come through a local tunnel; their address means nothing on this network.
@@ -674,6 +705,7 @@ impl Shared {
         let (usb, other): (Vec<&Device>, Vec<&Device>) = other.into_iter().partition(|d| d.is_usb());
         let online_wireless: Vec<&str> =
             wireless.iter().filter(|d| d.state == "device").map(|d| d.serial.as_str()).collect();
+        let available = self.available(&list);
         let devices = DevicesDto {
             loaded: list.loaded,
             error: list.error.clone(),
@@ -698,8 +730,7 @@ impl Shared {
                     }
                 })
                 .collect(),
-            available: list
-                .available
+            available: available
                 .iter()
                 .map(|s| {
                     let k = adb::serial_of_instance(&s.instance)
@@ -742,7 +773,11 @@ impl Shared {
             restarting: self.restarting.load(Ordering::Relaxed),
             notice: self.restart_notice.lock().unwrap().as_ref().map(notice_dto),
         };
-        let present = (list.loaded && list.error.is_none()).then(|| self.present(&list));
+        let present = (list.loaded && list.error.is_none()).then(|| {
+            let mut p = self.present(&list);
+            p.extend(available.iter().filter_map(|s| adb::serial_of_instance(&s.instance)).map(str::to_string));
+            p
+        });
         let logcat = self.logcat_phones(&list, &usb_info);
         drop(list);
 
@@ -999,8 +1034,12 @@ pub fn disconnect(shared: S, serials: Vec<String>) {
     if paused {
         shared.save_history();
     }
-    shared.run_each(serials, |adb, serial| {
-        adb.disconnect(serial).map_err(|e| format!("Could not disconnect {serial}: {e}"))
+    let me = shared.inner().clone();
+    shared.run_each(serials, move |adb, serial| {
+        let result = adb.disconnect(serial).map_err(|e| format!("Could not disconnect {serial}: {e}"));
+        // It may have just turned Wireless debugging off, so what we found before is out of date.
+        me.nearby.lock().unwrap().clear();
+        result
     });
 }
 
@@ -1397,6 +1436,26 @@ fn spawn_device_poller(shared: Arc<Shared>) {
         while start.elapsed() < DEVICE_POLL && !shared.refresh_now.swap(false, Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));
         }
+    });
+}
+
+/// Keeps looking for phones with this app's own mDNS, so they are listed even
+/// when adb's has stopped working.
+fn spawn_nearby(shared: Arc<Shared>) {
+    thread::spawn(move || loop {
+        let asked = Instant::now();
+        let found = adb::own_services(&[]);
+        let mut nearby = shared.nearby.lock().unwrap();
+        let before: Vec<MdnsService> = nearby.iter().map(|(_, s)| s.clone()).collect();
+        nearby.retain(|(t, s)| t.elapsed() < NEARBY_KEEP && !found.iter().any(|f| f.instance == s.instance));
+        nearby.extend(found.into_iter().map(|s| (asked, s)));
+        nearby.sort_by(|a, b| a.1.instance.cmp(&b.1.instance));
+        let changed = !nearby.iter().map(|(_, s)| s).eq(before.iter());
+        drop(nearby);
+        if changed {
+            shared.changed();
+        }
+        thread::sleep(NEARBY_EVERY);
     });
 }
 

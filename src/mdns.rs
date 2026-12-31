@@ -16,6 +16,12 @@ pub const PAIRING: &str = "_adb-tls-pairing._tcp.local";
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
 
+/// Class IN with the "unicast response" bit (RFC 6762 section 5.4). Android
+/// advertises pairing from a different responder than the connect service, and
+/// that one answers only the multicast group, where we don't listen, unless
+/// asked for a unicast response.
+const CLASS_IN_UNICAST: u16 = 0x8001;
+
 const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
 const TYPE_SRV: u16 = 33;
@@ -53,7 +59,7 @@ pub fn build_query(id: u16, questions: &[(String, u16)]) -> Vec<u8> {
     for (name, qtype) in questions {
         encode_name(name, &mut out);
         out.extend_from_slice(&qtype.to_be_bytes());
-        out.extend_from_slice(&1u16.to_be_bytes()); // class IN
+        out.extend_from_slice(&CLASS_IN_UNICAST.to_be_bytes());
     }
     out
 }
@@ -168,7 +174,8 @@ fn pointed(records: &[Record], service: &str) -> Vec<String> {
 
 /// Asks for Wireless debugging services: all of them, and the `instances`
 /// by name. Sends to the mDNS group and to each of `hosts`, and collects
-/// answers for `wait`. Instances only named in a PTR answer are asked for
+/// answers for `wait`, or until all of `instances` (if any) are found.
+/// Instances only named in a PTR answer are asked for
 /// again by name.
 pub fn query(hosts: &[Ipv4Addr], instances: &[String], wait: Duration) -> Vec<(String, SocketAddrV4)> {
     query_service(SERVICE, hosts, instances, wait)
@@ -223,6 +230,9 @@ fn query_to(dests: &[SocketAddr], service: &str, instances: &[String], wait: Dur
             send(&socket, dests, &build_query(id, &q));
             asked.extend(missing);
         }
+        if !instances.is_empty() && instances.iter().all(|i| found.iter().any(|(f, _)| f == i)) {
+            break;
+        }
     }
     found
 }
@@ -274,7 +284,7 @@ pub mod tests {
         let q = build_query(7, &[(SERVICE.to_string(), TYPE_PTR)]);
         assert_eq!(&q[0..6], &[0, 7, 0, 0, 0, 1]);
         assert_eq!(&q[12..17], b"\x10_adb");
-        assert_eq!(&q[q.len() - 4..], &[0, 12, 0, 1]);
+        assert_eq!(&q[q.len() - 4..], &[0, 12, 0x80, 1]);
         // Not a response, so it doesn't parse as one.
         assert!(parse_response(&q).is_none());
     }
@@ -357,5 +367,7 @@ mod lan {
             println!("from {from}: {names:?}");
         }
         println!("adb services: {:?}", query(&[], &[], Duration::from_secs(2)));
+        // Needs a phone showing "Pair device with QR code" after a scan.
+        println!("adb pairing: {:?}", query_service(PAIRING, &[], &[], Duration::from_secs(2)));
     }
 }

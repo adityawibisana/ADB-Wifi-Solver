@@ -3,7 +3,7 @@
 use crate::adb::{self, Adb};
 use crate::{mdns, qr};
 use rand::{distributions::Alphanumeric, Rng};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +17,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long to rely on adb's mDNS alone after pairing before also asking
 /// the phone directly, and how often to ask it after that.
 const OWN_MDNS_AFTER: Duration = Duration::from_secs(4);
+/// The same, when adb already missed the phone's pairing service.
+const OWN_MDNS_AFTER_DEAF: Duration = Duration::from_millis(500);
 const OWN_MDNS_EVERY: Duration = Duration::from_secs(3);
 const OWN_MDNS_WAIT: Duration = Duration::from_millis(1500);
-const STUCK_MDNS: &str = "adb sees the phone but not its address, so it can't pair. Restarting the adb server                           usually fixes this.";
+/// How long to wait before trying an address that failed again.
+const RETRY_CONNECT: Duration = Duration::from_secs(3);
+const STUCK_HINT_AFTER: Duration = Duration::from_secs(6);
+const STILL_WAITING: &str = if cfg!(windows) {
+    "Still waiting. If you already scanned, check that your firewall allows adb on this network (mDNS uses UDP 5353)."
+} else if cfg!(target_os = "macos") {
+    "Still waiting. If you already scanned, check that the phone and this Mac are on the same Wi-Fi, and that adbqr is \
+     turned on in System Settings > Privacy & Security > Local Network."
+} else {
+    "Still waiting. If you already scanned, check that the phone and this computer are on the same Wi-Fi."
+};
+const STUCK_MDNS: &str = "adb sees the phone but not its address, so it can't pair. Restarting the adb server usually fixes this.";
 pub const SERVER_HUNG: &str = "The adb server isn't responding. Restart it with \"Restart adb server\" at the top, \
                                then try again.";
 
@@ -124,8 +137,8 @@ impl Worker {
     }
 
     fn run(&self) -> Result<String, String> {
-        let (phone_ip, guid) = self.pair()?;
-        let serial = self.connect(&phone_ip, guid.as_deref())?;
+        let (phone_ip, guid, adb_sees) = self.pair()?;
+        let serial = self.connect(&phone_ip, guid.as_deref(), adb_sees)?;
 
         let name = self.adb.phone_info(&serial).ok().and_then(|i| i.name.or(i.model)).unwrap_or_default();
         Ok(if name.is_empty() { serial } else { format!("{name} ({serial})") })
@@ -147,24 +160,18 @@ impl Worker {
         Ok(())
     }
 
-    /// Warns if adb has no mDNS, since then the phone is never found. Only a
-    /// warning, so it runs after the QR code is up rather than before.
+    /// Notes in the log whether adb has mDNS. Not shown to the user: the phone
+    /// is found without it, and there is nothing they need to do.
     fn check_mdns(&self) {
         match self.adb.run(&["mdns", "check"], Duration::from_secs(10)) {
             Ok(out) if out.text.contains("mdns daemon version") => {}
-            _ => self.update(|p| {
-                p.warning = Some(
-                    "adb reports mDNS is unavailable, so the phone may not be found. \
-                     Update platform-tools to version 34 or newer."
-                        .into(),
-                );
-                p.help = None;
-            }),
+            _ => self.adb.note("  adb has no mDNS; relying on adbqr's own search".into()),
         }
     }
 
-    /// Shows QR codes until one pairs, then returns the phone's IP and guid.
-    fn pair(&self) -> Result<(String, Option<String>), String> {
+    /// Shows QR codes until one pairs, then returns the phone's IP and guid,
+    /// and whether adb's mDNS saw it.
+    fn pair(&self) -> Result<(String, Option<String>, bool), String> {
         let mut last_error = String::new();
         for attempt in 1..=MAX_ATTEMPTS {
             let name = format!("adbqr-{}", random_alnum(8));
@@ -179,20 +186,24 @@ impl Worker {
             });
             if attempt == 1 {
                 self.start_server()?;
+                // If this fails, pairing itself says what's wrong.
+                let _ = self.adb.unblock();
             }
 
-            let addr = self.wait_for_pairing_service(&name, attempt == 1)?;
+            let (addr, adb_sees) = self.wait_for_pairing_service(&name, attempt == 1)?;
             let ip = adb::host_of(&addr).to_string();
             self.update(|p| {
                 p.qr = None;
                 p.deadline = None;
-                p.status = format!("Found phone at {addr}, pairing...");
+                p.status = "Found the phone. Pairing...".into();
+                p.warning = None;
+                p.help = None;
             });
 
-            match self.adb.run(&["pair", &addr, &password], Duration::from_secs(30)) {
+            match self.adb.run_reaching(&addr, &["pair", &addr, &password], Duration::from_secs(30)) {
                 Ok(out) if adb::pair_succeeded(&out.text) => {
                     self.status("Paired. Connecting...");
-                    return Ok((ip, adb::pair_guid(&out.text)));
+                    return Ok((ip, adb::pair_guid(&out.text), adb_sees));
                 }
                 Ok(out) => last_error = out.text.trim().to_string(),
                 Err(e) => last_error = e,
@@ -206,41 +217,49 @@ impl Worker {
         Err(format!("Pairing failed after {MAX_ATTEMPTS} attempts: {last_error}"))
     }
 
-    /// Polls mDNS for the pairing service the phone advertises after the scan.
-    /// The QR code's countdown starts here, once adb is up to see the phone.
-    fn wait_for_pairing_service(&self, name: &str, check_mdns: bool) -> Result<String, String> {
+    /// Waits for the pairing service the phone advertises after the scan. Both
+    /// adb and this app look for it, since adb's mDNS can go deaf (a server that
+    /// ran through a sleep or a network change) while the phone is right there.
+    /// Returns its address, and whether adb saw it too.
+    /// The QR code's countdown starts here, once adb is up to pair.
+    fn wait_for_pairing_service(&self, name: &str, check_mdns: bool) -> Result<(String, bool), String> {
         let start = Instant::now();
         self.update(|p| {
             p.deadline = Some(start + self.timeout);
             p.status = "Waiting for the phone to scan the QR code...".into();
         });
+        let search = search_pairing(name);
         let mut hinted = false;
-        let mut stuck_hinted = false;
+        let mut stuck_since: Option<Instant> = None;
         let mut mdns_checked = !check_mdns;
         loop {
             self.check_cancel()?;
+            let mut adb_sees = false;
             if let Ok(services) = self.adb.quiet().mdns_services() {
                 if let Some(s) = services
                     .iter()
                     .find(|s| s.instance == name && s.service_type.contains("_adb-tls-pairing"))
                 {
                     if !unspecified(&s.addr) {
-                        return Ok(s.addr.clone());
+                        return Ok((s.addr.clone(), true));
                     }
                     // adb heard the phone but lost its IP (seen as 0.0.0.0 on PCs with
-                    // several network adapters). Ask the phone directly instead.
-                    if let Some(addr) = self.resolve_pairing(name, &s.addr) {
-                        return Ok(addr);
-                    }
-                    if !stuck_hinted {
-                        stuck_hinted = true;
-                        hinted = true; // this explains the wait better than the firewall hint
-                        self.update(|p| {
-                            p.warning = Some(STUCK_MDNS.into());
-                            p.help = Some(Help::RestartServer);
-                        });
-                    }
+                    // several network adapters). Our own search usually has it.
+                    adb_sees = true;
                 }
+            }
+            if let Some(addr) = search.lock().unwrap().take() {
+                if !adb_sees {
+                    self.adb.note(format!("  adb doesn't see the phone; adbqr found it at {addr}"));
+                }
+                return Ok((addr, false));
+            }
+            if adb_sees && !hinted && stuck_since.get_or_insert_with(Instant::now).elapsed() > STUCK_HINT_AFTER {
+                hinted = true; // this explains the wait better than the firewall hint
+                self.update(|p| {
+                    p.warning = Some(STUCK_MDNS.into());
+                    p.help = Some(Help::RestartServer);
+                });
             }
             if !mdns_checked {
                 mdns_checked = true;
@@ -250,11 +269,7 @@ impl Worker {
             if !hinted && elapsed > FIREWALL_HINT_AFTER {
                 hinted = true;
                 self.update(|p| {
-                    p.warning = Some(
-                        "Still waiting. If you already scanned, check that your firewall \
-                         allows adb on this network (mDNS uses UDP 5353)."
-                            .into(),
-                    );
+                    p.warning = Some(STILL_WAITING.into());
                     p.help = Some(Help::Firewall);
                 });
             }
@@ -266,27 +281,16 @@ impl Worker {
         }
     }
 
-    /// Finds the pairing service's real address with this app's own mDNS client.
-    fn resolve_pairing(&self, name: &str, bad: &str) -> Option<String> {
-        self.adb.note(format!("  adb reported the pairing service at {bad}; asking the phone directly"));
-        let found = mdns::query_service(mdns::PAIRING, &[], &[name.to_string()], OWN_MDNS_WAIT);
-        let addr = found.into_iter().find(|(i, _)| i == name).map(|(_, a)| a.to_string());
-        match &addr {
-            Some(a) => self.adb.note(format!("  the phone answered from {a}")),
-            None => self.adb.note("  no answer; still waiting".into()),
-        }
-        addr
-    }
-
     /// Waits for the paired phone to appear in `adb devices`, connecting it if adb doesn't.
-    fn connect(&self, ip: &str, guid: Option<&str>) -> Result<String, String> {
+    fn connect(&self, ip: &str, guid: Option<&str>, adb_sees: bool) -> Result<String, String> {
         let matches = |serial: &str| {
             serial.starts_with(&format!("{ip}:")) || guid.is_some_and(|g| serial.contains(g))
         };
         let start = Instant::now();
-        let mut tried = HashSet::new();
+        // Addresses connected to, and when.
+        let mut tried: HashMap<String, Instant> = HashMap::new();
         let mut last_error = String::from("the phone never advertised its connection service");
-        let mut next_own_query = start + OWN_MDNS_AFTER;
+        let mut next_own_query = start + if adb_sees { OWN_MDNS_AFTER } else { OWN_MDNS_AFTER_DEAF };
         let phone_ip: Option<std::net::Ipv4Addr> = ip.parse().ok();
 
         loop {
@@ -298,7 +302,7 @@ impl Worker {
                 // adb's and drop ours, or the phone is listed twice.
                 let by_mdns = mine.iter().find(|s| guid.is_some_and(|g| s.contains(g)));
                 if let Some(keep) = by_mdns.or(mine.first()) {
-                    for other in mine.iter().filter(|s| *s != keep && tried.contains(**s)) {
+                    for other in mine.iter().filter(|s| *s != keep && tried.contains_key(**s)) {
                         self.adb.note(format!("  adb also connected it as {keep}; disconnecting {other}"));
                         let _ = self.adb.run(&["disconnect", other], Duration::from_secs(5));
                     }
@@ -330,25 +334,47 @@ impl Worker {
                 candidates.extend(mine);
             }
             for addr in candidates {
-                if tried.insert(addr.clone()) {
-                    self.status(format!("Connecting to {addr}..."));
-                    match self.adb.run(&["connect", &addr], Duration::from_secs(15)) {
+                if tried.get(&addr).is_none_or(|t| t.elapsed() > RETRY_CONNECT) {
+                    self.status("Connecting...");
+                    match self.adb.run_reaching(&addr, &["connect", &addr], Duration::from_secs(15)) {
                         Ok(out) if out.text.contains("connected to") => {}
                         Ok(out) => last_error = out.text.trim().to_string(),
                         Err(e) => last_error = e,
                     }
+                    tried.insert(addr, Instant::now());
                 }
             }
             if start.elapsed() > CONNECT_TIMEOUT {
                 // Paired, so the network and firewall are fine; adb's mDNS is the likely culprit.
                 self.update(|p| p.help = Some(Help::RestartServer));
                 return Err(format!(
-                    "Paired, but could not connect: {last_error}. Restarting the adb server usually fixes this;                      then use Reconnect, or pair again."
+                    "Paired, but could not connect: {last_error}. Restarting the adb server usually fixes this; then use Reconnect, or pair again."
                 ));
             }
             sleep(POLL);
         }
     }
+}
+
+/// Looks for the pairing service with this app's own mDNS client in the
+/// background, until it's found or the returned slot is dropped.
+fn search_pairing(name: &str) -> Arc<Mutex<Option<String>>> {
+    let found = Arc::new(Mutex::new(None));
+    let slot = Arc::downgrade(&found);
+    let name = name.to_string();
+    thread::spawn(move || {
+        while slot.strong_count() > 0 {
+            let services = mdns::query_service(mdns::PAIRING, &[], std::slice::from_ref(&name), OWN_MDNS_WAIT);
+            if let Some((_, addr)) = services.into_iter().find(|(i, _)| *i == name) {
+                if let Some(slot) = slot.upgrade() {
+                    *slot.lock().unwrap() = Some(addr.to_string());
+                }
+                return;
+            }
+            sleep(Duration::from_millis(250)); // the query returns at once when there is no network
+        }
+    });
+    found
 }
 
 /// Whether an `ip:port` has no real host (`0.0.0.0` or `[::]`).

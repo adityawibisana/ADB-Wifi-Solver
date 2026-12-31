@@ -163,8 +163,8 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 
 ## Troubleshooting
 
-- **Nothing happens after scanning.** Pairing is found over mDNS (UDP 5353). Make sure your firewall allows adb on this network. On Windows, the network should be set to *Private*. When the wait drags on, adbqr shows a firewall warning; click it for step-by-step help, or **Allow adb through the firewall** to let adbqr do it. That adds an inbound rule named `adb (adbqr)` for this adb on private networks and removes rules that block adb (Windows saves those when its "allow access?" prompt is cancelled). Windows asks for administrator approval first.
-- **"mDNS is unavailable" warning.** Update platform-tools.
+- **Nothing happens after scanning.** Check that the phone and the PC are on the same Wi-Fi, not a guest network. adbqr looks for the phone over mDNS (UDP 5353) both through adb and by itself, so it still pairs when adb's own mDNS has stopped working. If neither finds the phone, make sure your firewall allows adb on this network. On Windows, the network should be set to *Private*. When the wait drags on, adbqr shows a firewall warning; click it for step-by-step help, or **Allow adb through the firewall** to let adbqr do it. That adds an inbound rule named `adb (adbqr)` for this adb on private networks and removes rules that block adb (Windows saves those when its "allow access?" prompt is cancelled). Windows asks for administrator approval first.
+- **Android Studio or an emulator briefly loses its connection (macOS).** macOS can cut a long-running adb server off from the local network after the app that started it closes. When adbqr can reach the phone but adb can't, it restarts the adb server and tries again on its own; other adb tools reconnect by themselves.
 - **Find can't find a paired phone.** Check that Wireless debugging is on and the phone is on the same Wi-Fi as the PC. Guest networks and some office networks stop devices from reaching each other, and then nothing on the PC can reach the phone.
 - **A disconnected phone comes back.** For phones listed by mDNS name, Disconnect turns off Wireless debugging; if it's turned back on, adb reconnects. Check the adb log for what happened.
 - **"The adb server isn't responding."** The adb server stopped answering, so every adb command hangs, including those from Android Studio. Click **Restart adb server**: it runs `adb kill-server`, force-kills the server process if that doesn't work, and starts a new one. Other adb tools reconnect on their own.
@@ -174,11 +174,11 @@ The app ends up in `target/release/adbqr` (`adbqr.exe` on Windows). No Node.js o
 ## How it works
 
 1. Generates a random service name and password and shows them as a `WIFI:T:ADB;S:<name>;P:<password>;;` QR code, the same format Android Studio uses.
-2. After the scan, the phone advertises an `_adb-tls-pairing` mDNS service under that name. adbqr waits for it to appear in `adb mdns services`.
+2. After the scan, the phone advertises an `_adb-tls-pairing` mDNS service under that name. adbqr waits for it to appear in `adb mdns services`, and looks for it with its own mDNS client at the same time; whichever finds it first is used.
 3. Runs `adb pair <addr> <password>`.
 4. Waits for the phone's `_adb-tls-connect` service and runs `adb connect` if adb doesn't connect on its own.
 
-Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs), with the mDNS client in [`src/mdns.rs`](src/mdns.rs), the ARP, gateway and port-scan helpers in [`src/net.rs`](src/net.rs), and the remembered phones in [`src/history.rs`](src/history.rs).
+Phones under **Available on Wi-Fi** come from both adb's mDNS and adbqr's own. Finding paired phones without adb's mDNS is in [`src/finder.rs`](src/finder.rs), with the mDNS client in [`src/mdns.rs`](src/mdns.rs), the ARP, gateway and port-scan helpers in [`src/net.rs`](src/net.rs), and the remembered phones in [`src/history.rs`](src/history.rs).
 
 The Logcat tab runs `adb -s <serial> logcat -v threadtime -T 500` for each ticked phone and `ps -A -o PID,NAME` when streaming starts, when a line's PID isn't known yet and every 5 seconds ([`src/logcat.rs`](src/logcat.rs)). The page gets new lines as they arrive (at most about 30 times a second) and does all the filtering itself ([`ui/logcat.js`](ui/logcat.js)), drawing only the rows on screen.
 

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// How long a command may take when it has to start the adb server first.
 /// Starting one takes a few seconds; a running one answers at once.
-pub const COLD_START: Duration = Duration::from_secs(15);
+pub const COLD_START: Duration = Duration::from_secs(20);
 
 /// Receives each adb command line and its output, for the log view.
 pub type Logger = Arc<dyn Fn(String) + Send + Sync>;
@@ -281,6 +281,58 @@ impl Adb {
         &self.path
     }
 
+    /// Checks whether macOS is keeping the adb server off the local network (see
+    /// [`Self::run_reaching`]) and restarts it if so. Done while the QR code is
+    /// up, so the restart is over by the time the phone has scanned it.
+    ///
+    /// It has adb connect to a port on the router where nothing listens. That
+    /// is refused or ignored normally, but a blocked server gets "No route to
+    /// host" at once, while this app doesn't.
+    pub fn unblock(&self) -> Result<(), String> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let Some(router) = crate::net::default_gateway() else { return Ok(()) };
+        let addr = std::net::SocketAddr::from((router, 9));
+        let wait = Duration::from_millis(1500);
+        match self.quiet().run(&["connect", &addr.to_string()], wait) {
+            Ok(out) if out.text.contains("No route to host") => {}
+            _ => return Ok(()),
+        }
+        if let Err(e) = std::net::TcpStream::connect_timeout(&addr, wait) {
+            if e.kind() == std::io::ErrorKind::HostUnreachable {
+                return Ok(()); // the network's fault, not the server's
+            }
+        }
+        self.note("  macOS is keeping the adb server off the local network; restarting it".into());
+        self.restart_server().map(|_| ())
+    }
+
+    /// Runs `adb pair` or `adb connect` for the phone at `addr`. If macOS is
+    /// keeping the adb server off the local network, restarts the server and
+    /// runs it again.
+    ///
+    /// macOS grants local network access to the app that started the server.
+    /// The server outlives that app, and can then be cut off: every connection
+    /// fails with "No route to host" and its mDNS hears nothing, until a new
+    /// server is started. Restarting briefly drops other adb connections, so
+    /// it's only done when this app can reach the phone and adb can't.
+    pub fn run_reaching(&self, addr: &str, args: &[&str], timeout: Duration) -> Result<Output, String> {
+        let out = self.run(args, timeout)?;
+        if !cfg!(target_os = "macos") || !looks_blocked(&out.text) {
+            return Ok(out);
+        }
+        let reachable = addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok());
+        if !reachable {
+            return Ok(out);
+        }
+        self.note(format!("  adbqr can reach {addr} but the adb server can't; restarting the server"));
+        self.restart_server()?;
+        self.run(args, timeout)
+    }
+
     /// Runs adb with a timeout and returns its combined stdout and stderr.
     pub fn run(&self, args: &[&str], timeout: Duration) -> Result<Output, String> {
         if let Some(log) = &self.log {
@@ -389,9 +441,11 @@ impl Adb {
     /// is free: any adb call (this app's own polling included) starts a fresh
     /// server as soon as the old one is gone, and that one must not be killed.
     pub fn restart_server(&self) -> Result<String, String> {
-        let _ = self.run(&["kill-server"], Duration::from_secs(5));
-        // Long enough for this call to cold-start a server if kill-server worked.
-        if self.run(&["devices"], Duration::from_secs(10)).is_err() {
+        let stopped = self.run(&["kill-server"], Duration::from_secs(5)).is_ok_and(|o| o.success);
+        // If that worked, this call or another one cold-starts a new server. Its
+        // first answer can take over 10 seconds; killing it would start that over.
+        let wait = if stopped { COLD_START } else { Duration::from_secs(10) };
+        if self.run(&["devices"], wait).is_err() {
             let port = server_port();
             let pid = listener_pid(port).ok_or_else(|| {
                 format!("adb kill-server did not stop the server, and no process listening on port {port} was found")
@@ -412,7 +466,7 @@ impl Adb {
     /// Connects to a phone's `ip:port` connection service. Works without a QR
     /// code only if the phone was paired with this PC before.
     pub fn connect(&self, addr: &str) -> Result<String, String> {
-        let out = self.run(&["connect", addr], Duration::from_secs(15))?;
+        let out = self.run_reaching(addr, &["connect", addr], Duration::from_secs(15))?;
         let text = out.text.trim();
         if text.contains("connected to") && !text.contains("failed") {
             Ok(format!("Reconnected {addr}"))
@@ -518,11 +572,16 @@ impl Adb {
             let mut ours = services
                 .iter()
                 .filter(|s| s.service_type.contains("_adb-tls-connect") && instance_is_phone(&s.instance, serialno));
-            let service = ours.clone().find(|s| host_of(&s.addr) == ip).or_else(|| ours.next());
+            let mut service = ours.clone().find(|s| host_of(&s.addr) == ip).or_else(|| ours.next()).cloned();
+            // adb's mDNS sometimes doesn't see the phone. Ask it directly.
+            if service.is_none() && tried.is_none() && start.elapsed() > Duration::from_secs(2) {
+                let hosts: Vec<std::net::Ipv4Addr> = ip.parse().into_iter().collect();
+                service = own_services(&hosts).into_iter().find(|s| instance_is_phone(&s.instance, serialno));
+            }
             match service {
                 Some(s) if tried.as_deref() != Some(&s.addr) => {
                     status("Connecting...");
-                    let out = self.run(&["connect", &s.addr], Duration::from_secs(15))?;
+                    let out = self.run_reaching(&s.addr, &["connect", &s.addr], Duration::from_secs(15))?;
                     let text = out.text.trim();
                     if !connect_succeeded(text) {
                         return Err(format!("adb connect {} said: {text}", s.addr));
@@ -733,6 +792,19 @@ pub fn parse_mdns_services(text: &str) -> Vec<MdnsService> {
         .collect()
 }
 
+/// Phones with Wireless debugging on, found with this app's own mDNS client.
+/// Also asks `hosts` directly. Takes about 1.5 seconds.
+pub fn own_services(hosts: &[std::net::Ipv4Addr]) -> Vec<MdnsService> {
+    crate::mdns::query(hosts, &[], Duration::from_millis(1500))
+        .into_iter()
+        .map(|(instance, addr)| MdnsService {
+            instance,
+            service_type: "_adb-tls-connect._tcp".into(),
+            addr: addr.to_string(),
+        })
+        .collect()
+}
+
 /// Phones advertising Wireless debugging that adb isn't connected to, one per
 /// phone. adb only lets them connect if they were paired with this PC before.
 pub fn reconnectable(services: &[MdnsService], devices: &[Device]) -> Vec<MdnsService> {
@@ -760,6 +832,14 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
             Some(Device { serial, state, model })
         })
         .collect()
+}
+
+/// Whether `adb pair` or `adb connect` failed the way it does when the server
+/// can't open connections. `adb pair` doesn't say why, only that it got no answer.
+fn looks_blocked(text: &str) -> bool {
+    text.contains("No route to host")
+        || text.contains("couldn't read status message")
+        || text.contains("Unable to start pairing client")
 }
 
 pub fn pair_succeeded(text: &str) -> bool {
@@ -832,6 +912,15 @@ mod tests {
         assert!(!dev("emulator-5554").is_wireless());
         assert!(!dev("R5CT1234ABC").is_wireless());
         assert!(!is_mdns_serial("192.168.1.20:37891"));
+    }
+
+    #[test]
+    fn blocked_server() {
+        assert!(looks_blocked("error: protocol fault (couldn't read status message): Undefined error: 0"));
+        assert!(looks_blocked("failed to connect to '192.168.1.29:34223': No route to host"));
+        assert!(!looks_blocked("Failed: Wrong password or connection was dropped."));
+        assert!(!looks_blocked("failed to connect to '192.168.1.29:34223': Connection refused"));
+        assert!(!looks_blocked("connected to 192.168.1.29:34223"));
     }
 
     #[test]
