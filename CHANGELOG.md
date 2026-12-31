@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.0 - 2026-12-31
+
+- Pair even when macOS cuts the adb server off the network (07e7892)
+
 ## v0.8.0 - 2026-12-29
 
 - Keep cleared Logcat lines from coming back (ec524fa)
